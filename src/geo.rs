@@ -297,7 +297,7 @@ fn simple_places(
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
-    let step = format!("geo2:{}-{:02}", ctx.year, ctx.month);
+    let step = format!("geo3:{}-{:02}", ctx.year, ctx.month);
     if ctx.db.done(&step)? {
         println!("Déjà à jour ce mois-ci.");
         return Ok(());
