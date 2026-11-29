@@ -183,6 +183,12 @@ pub fn request(
                 let mut buf = Vec::new();
                 match resp.into_reader().take(MAX_BODY).read_to_end(&mut buf) {
                     Ok(_) => Ok(buf),
+                    // Certains sites (ex. eAmbrosia) ferment la connexion sans
+                    // le signal de fin habituel : la réponse est pourtant
+                    // complète (sa lecture en JSON le vérifie ensuite).
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => {
+                        Ok(buf)
+                    }
                     Err(e) => Err((None, Fail::Network(e.to_string()))),
                 }
             }
