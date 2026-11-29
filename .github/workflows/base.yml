@@ -77,5 +77,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add journal/erreurs.log
             git commit -m "Journal des erreurs"
+            # Le dépôt a pu changer pendant le lancement : on récupère d'abord.
+            git pull --rebase
             git push
           fi
