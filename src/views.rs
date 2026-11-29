@@ -253,6 +253,21 @@ fn mapping(db: &str, dir: &Path) -> Result<Mapping, String> {
     Ok(out)
 }
 
+/// `lbzip2` (rapide) s'il est installé, sinon `bzip2` (toujours présent).
+fn bz2_tool() -> &'static str {
+    let fast = std::process::Command::new("lbzip2")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if fast {
+        "lbzip2"
+    } else {
+        "bzip2"
+    }
+}
+
 /// Ajoute les visites d'un mois.
 fn add_month(
     year: u32,
@@ -275,7 +290,7 @@ fn add_month(
     let mut lines: u64 = 0;
     let mut matched: u64 = 0;
     let mut stopped = false;
-    let result = http::read_lines(&path, "lbzip2", |line| {
+    let result = http::read_lines(&path, bz2_tool(), |line| {
         lines += 1;
         if lines.is_multiple_of(50_000_000) {
             println!("    {} millions de lignes", lines / 1_000_000);
