@@ -1,24 +1,44 @@
 name: Base de notoriété
 
-# Toutes les 6 heures (et à la demande, bouton « Run workflow »). Chaque
-# lancement reprend là où le précédent s'est arrêté.
+# Toujours un seul lancement prévu à la fois :
+# - un nouveau lancement (manuel ou automatique) annule les lancements qui
+#   attendaient encore leur tour (le compte à rebours repart de lui) ; celui
+#   qui travaille déjà n'est jamais coupé ;
+# - tant que la base n'est pas finie, le suivant démarre dès la fin du travail ;
+# - ensuite, le suivant démarre 6 heures après le début du lancement.
+# Pour démarrer (ou redémarrer après une annulation) : « Run workflow ».
 on:
-  schedule:
-    - cron: "23 */6 * * *"
   workflow_dispatch:
-
-# Jamais deux lancements en même temps.
-concurrency:
-  group: base-notoriete
-  cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
+  prise:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Annulation des lancements qui attendaient
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for id in $(gh run list --workflow base.yml --limit 30 --json databaseId,status \
+              --jq ".[] | select(.databaseId != ${{ github.run_id }}) | select(.status != \"completed\") | .databaseId"); do
+            travail=$(gh run view "$id" --json jobs --jq '[.jobs[] | select(.name == "base" and .status == "in_progress")] | length')
+            if [ "$travail" -eq 0 ]; then gh run cancel "$id" || true; fi
+          done
+
   base:
+    needs: prise
+    # Jamais deux constructions en même temps.
+    concurrency:
+      group: base-notoriete
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    outputs:
+      suivre: ${{ steps.fin.outputs.suivre }}
     steps:
       - name: Récupération de l'outil
         uses: actions/checkout@v4
@@ -81,3 +101,28 @@ jobs:
             git pull --rebase
             git push
           fi
+
+      - name: Travail fini ?
+        id: fin
+        if: always()
+        run: |
+          if [ -f a_suivre ]; then echo "suivre=oui" >> "$GITHUB_OUTPUT"; else echo "suivre=non" >> "$GITHUB_OUTPUT"; fi
+
+  suivant:
+    needs: base
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Lancement suivant
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "${{ needs.base.outputs.suivre }}" != "oui" ]; then
+            # Base complète : le suivant démarre 6 h après le début de ce lancement.
+            debut=$(gh run view ${{ github.run_id }} --json startedAt --jq '.startedAt | fromdate')
+            attente=$(( debut + 21600 - $(date +%s) ))
+            if [ "$attente" -gt 0 ]; then sleep "$attente"; fi
+          fi
+          gh workflow run base.yml --ref "${{ github.ref_name }}"
