@@ -312,10 +312,17 @@ fn run() -> Result<bool, String> {
 }
 
 fn main() {
+    let _ = std::fs::remove_file("a_suivre");
     match run() {
-        Ok(_) => {}
+        // Travail pas fini : le lancement suivant démarre dès la fin de
+        // celui-ci (fichier lu par GitHub Actions).
+        Ok(false) => {
+            let _ = std::fs::write("a_suivre", "");
+        }
+        Ok(true) => {}
         Err(e) => {
             log(&e);
+            let _ = std::fs::write("a_suivre", "");
             eprintln!("Le lancement suivant reprendra là où celui-ci s'est arrêté.");
             std::process::exit(1);
         }
