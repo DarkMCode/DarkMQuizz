@@ -6,12 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::http::{self, Body, Fail};
 
-/// Le service Wikidata actuel, puis le nouveau (qui le remplace en 2026-2027) :
-/// si le premier ne répond plus ou a déménagé, le second prend le relais.
-const ENDPOINTS: [&str; 2] = [
-    "https://query.wikidata.org/sparql",
-    "https://query-next.wikidata.org/sparql",
-];
+/// Le nouveau service de recherche Wikidata (SPARQL standard).
+const ENDPOINT: &str = "https://query-next.wikidata.org/sparql";
 const ENTITY: &str = "http://www.wikidata.org/entity/Q";
 
 pub type Row = HashMap<String, String>;
@@ -33,27 +29,17 @@ PREFIX schema: <http://schema.org/>
 pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     let full = format!("{PREFIXES}{sparql}");
     let form = [("query", full.as_str()), ("format", "json")];
-    let mut last = String::new();
-    let mut answer = None;
-    for endpoint in ENDPOINTS {
-        match http::request(
-            "POST",
-            endpoint,
-            &[("Accept", "application/sparql-results+json")],
-            Body::Form(&form),
-            false,
-        ) {
-            Ok(b) => {
-                answer = Some(b);
-                break;
-            }
-            // Calcul trop long (limite de temps par demande) : à découper.
-            Err(Fail::Status(code, msg)) if code == 500 || too_long(&msg) => return Ok(None),
-            Err(f) => last = f.text(endpoint),
-        }
-    }
-    let Some(bytes) = answer else {
-        return Err(last);
+    let bytes = match http::request(
+        "POST",
+        ENDPOINT,
+        &[("Accept", "application/sparql-results+json")],
+        Body::Form(&form),
+        false,
+    ) {
+        Ok(b) => b,
+        // Calcul trop long (limite de temps par demande) : à découper.
+        Err(Fail::Status(code, msg)) if code == 500 || too_long(&msg) => return Ok(None),
+        Err(f) => return Err(f.text(ENDPOINT)),
     };
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(j) => j,
