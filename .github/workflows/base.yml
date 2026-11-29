@@ -1,14 +1,19 @@
 name: Base de notoriété
 
 # Toujours un seul lancement prévu à la fois :
-# - un nouveau lancement (manuel ou automatique) annule les lancements qui
-#   attendaient encore leur tour (le compte à rebours repart de lui) ; celui
-#   qui travaille déjà n'est jamais coupé ;
-# - tant que la base n'est pas finie, le suivant démarre dès la fin du travail ;
-# - ensuite, le suivant démarre 6 heures après le début du lancement.
+# - quand un lancement se termine, il affiche son résultat (vert ou rouge) et
+#   crée aussitôt le suivant, qui attend (rond jaune) jusqu'à 6 heures après
+#   le début du précédent, puis travaille ;
+# - un nouveau lancement (manuel ou automatique) annule ceux qui attendaient ;
+#   celui qui travaille déjà n'est jamais coupé.
 # Pour démarrer (ou redémarrer après une annulation) : « Run workflow ».
 on:
   workflow_dispatch:
+    inputs:
+      debut:
+        description: "Début du lancement précédent (rempli automatiquement, laisser vide)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -17,6 +22,7 @@ permissions:
 jobs:
   prise:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - name: Annulation des lancements qui attendaient
         env:
@@ -25,9 +31,18 @@ jobs:
         run: |
           for id in $(gh run list --workflow base.yml --limit 30 --json databaseId,status \
               --jq ".[] | select(.databaseId != ${{ github.run_id }}) | select(.status != \"completed\") | .databaseId"); do
-            travail=$(gh run view "$id" --json jobs --jq '[.jobs[] | select(.name == "base" and .status == "in_progress")] | length')
+            travail=$(gh run view "$id" --json jobs --jq '[.jobs[] | select(.name == "base" and (.status == "in_progress" or .status == "completed"))] | length')
+            # Seuls ceux qui n'ont pas commencé à travailler sont annulés.
             if [ "$travail" -eq 0 ]; then gh run cancel "$id" || true; fi
           done
+
+      - name: Attente (6 h après le début du lancement précédent)
+        run: |
+          debut="${{ inputs.debut }}"
+          if [ -n "$debut" ]; then
+            attente=$(( debut + 21600 - $(date +%s) ))
+            if [ "$attente" -gt 0 ]; then sleep "$attente"; fi
+          fi
 
   base:
     needs: prise
@@ -45,8 +60,12 @@ jobs:
 
       - name: Outils de décompression et dossier des téléchargements
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q lbzip2
+          # lbzip2 (plus rapide) si le site d'Ubuntu répond ; sinon l'outil
+          # utilise bzip2, déjà installé.
+          for i in 1 2 3; do
+            sudo apt-get update -q && sudo apt-get install -y -q lbzip2 && break
+            sleep 30
+          done || true
           sudo mkdir -p /mnt/telechargements
           sudo chown "$USER" /mnt/telechargements
 
@@ -112,17 +131,11 @@ jobs:
     needs: base
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
     steps:
-      - name: Lancement suivant
+      - name: Création du lancement suivant (il attendra son heure)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [ "${{ needs.base.outputs.suivre }}" != "oui" ]; then
-            # Base complète : le suivant démarre 6 h après le début de ce lancement.
-            debut=$(gh run view ${{ github.run_id }} --json startedAt --jq '.startedAt | fromdate')
-            attente=$(( debut + 21600 - $(date +%s) ))
-            if [ "$attente" -gt 0 ]; then sleep "$attente"; fi
-          fi
-          gh workflow run base.yml --ref "${{ github.ref_name }}"
+          debut=$(gh run view ${{ github.run_id }} --json startedAt --jq '.startedAt | fromdate')
+          gh workflow run base.yml --ref "${{ github.ref_name }}" -f debut="$debut"
