@@ -74,7 +74,7 @@ fn interval(host: &str) -> Duration {
         "api.deezer.com" => 130,
         "api.inaturalist.org" => 1100,
         "pokeapi.co" => 100,
-        "query.wikidata.org" => 200,
+        "query.wikidata.org" | "query-next.wikidata.org" => 200,
         _ => 1000,
     };
     Duration::from_millis(ms)
@@ -161,7 +161,7 @@ pub fn request(
     retry_500: bool,
 ) -> Result<Vec<u8>, Fail> {
     let site = host(url).to_owned();
-    let wikidata = site == "query.wikidata.org";
+    let wikidata = site == "query.wikidata.org" || site == "query-next.wikidata.org";
     let mut attempt = 0;
     loop {
         if wikidata {
