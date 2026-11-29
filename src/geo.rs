@@ -214,14 +214,27 @@ fn countries(views: &[u32]) -> Result<Vec<Item>, String> {
         .collect())
 }
 
+/// Régions ou États : `list_query` donne chaque élément (`?q`) et son code
+/// (`?c`) ; `subset` accepte un code (et donne le sous-ensemble) ou le refuse.
+/// Un seul élément par code (le plus visité). Renvoie aussi les codes de
+/// `expected` qui manquent.
 fn simple_places(
     views: &[u32],
     theme: &'static str,
     list_query: &str,
-    code_path: &'static str,
+    expected: &[&str],
     subset: impl Fn(&str) -> Option<String>,
-) -> Result<Vec<Item>, String> {
+) -> Result<(Vec<Item>, Vec<String>), String> {
     let rows = wd::query_all(list_query, theme)?;
+    // Élément → son code accepté (un élément peut en avoir plusieurs).
+    let mut codes: HashMap<u32, String> = HashMap::new();
+    for r in &rows {
+        if let (Some(q), Some(c)) = (r.get("q").and_then(|v| wd::qid(v)), r.get("c")) {
+            if subset(c).is_some() {
+                codes.insert(q, c.clone());
+            }
+        }
+    }
     let fields = [
         Field {
             name: "n",
@@ -234,11 +247,6 @@ fn simple_places(
             kind: Kind::Aliases,
         },
         Field {
-            name: "code",
-            path: code_path,
-            kind: Kind::One,
-        },
-        Field {
             name: "cap",
             path: "P36",
             kind: Kind::Current,
@@ -249,22 +257,25 @@ fn simple_places(
             kind: Kind::One,
         },
     ];
-    let mut records = wd::fetch(&ids_of(&rows), &fields)?;
+    let mut ids: Vec<u32> = codes.keys().copied().collect();
+    ids.sort_unstable();
+    let mut records = wd::fetch(&ids, &fields)?;
+    records.retain(|r| !r.label("n").is_empty());
     // Un seul élément par code (le plus visité).
-    records.sort_by_key(|r| std::cmp::Reverse(views_of(views, r.qid)));
+    records.sort_by_key(|r| (std::cmp::Reverse(views_of(views, r.qid)), r.qid));
     let mut seen = std::collections::HashSet::new();
-    records.retain(|r| !r.get("code").is_empty() && seen.insert(r.get("code").to_owned()));
+    records.retain(|r| seen.insert(codes[&r.qid].clone()));
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|c| !seen.contains(**c))
+        .map(|c| c.to_string())
+        .collect();
     let refs: Vec<u32> = records.iter().flat_map(|r| r.qids("cap")).collect();
     let labels = wd::labels(&refs)?;
-    Ok(records
+    let items = records
         .iter()
         .filter_map(|r| {
-            let name = r.label("n");
-            let code = r.get("code");
-            let subset = subset(code)?;
-            if name.is_empty() {
-                return None;
-            }
+            let code = codes[&r.qid].as_str();
             let data = json!({
                 "code": code,
                 "autres_noms": r.list("a"),
@@ -273,15 +284,16 @@ fn simple_places(
             });
             Some(Item {
                 theme,
-                subset,
+                subset: subset(code)?,
                 id: format!("Q{}", r.qid),
-                name,
+                name: r.label("n"),
                 notoriety: views_of(views, r.qid),
                 link: String::new(),
                 data: data.to_string(),
             })
         })
-        .collect())
+        .collect();
+    Ok((items, missing))
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
@@ -293,25 +305,27 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let views = views::load()?;
     let pays = countries(&views)?;
     println!("Pays : {}", pays.len());
-    let regions = simple_places(
+    let fr_codes: Vec<&str> = FR_REGIONS.split(' ').collect();
+    let (regions, missing_fr) = simple_places(
         &views,
         "regions_fr",
-        "SELECT DISTINCT ?q WHERE { ?q wdt:P2585 [] . FILTER NOT EXISTS { ?q wdt:P576 [] } }",
-        "wdt:P2585",
-        |code| {
-            FR_REGIONS
-                .split(' ')
-                .any(|c| c == code)
-                .then(|| "toutes".to_owned())
-        },
+        "SELECT ?q ?c WHERE { ?q wdt:P2585 ?c . FILTER NOT EXISTS { ?q wdt:P576 [] } }",
+        &fr_codes,
+        |code| fr_codes.contains(&code).then(|| "toutes".to_owned()),
     )?;
     println!("Régions françaises : {}", regions.len());
-    let states = simple_places(
+    let us_codes: Vec<String> = US_AREAS
+        .split_whitespace()
+        .filter_map(|e| e.split(':').next())
+        .map(|p| format!("US-{p}"))
+        .collect();
+    let us_refs: Vec<&str> = us_codes.iter().map(String::as_str).collect();
+    let (states, missing_us) = simple_places(
         &views,
         "etats_us",
-        "SELECT DISTINCT ?q WHERE { ?q wdt:P300 ?c . FILTER(STRSTARTS(?c, \"US-\")) \
+        "SELECT ?q ?c WHERE { ?q wdt:P300 ?c . FILTER(STRSTARTS(?c, \"US-\")) \
          FILTER NOT EXISTS { ?q wdt:P576 [] } }",
-        "wdt:P300",
+        &us_refs,
         |code| {
             let postal = code.strip_prefix("US-")?;
             US_AREAS
@@ -321,16 +335,12 @@ pub fn build(ctx: &mut Ctx) -> Res {
         },
     )?;
     println!("États américains : {}", states.len());
-    let counts = (states.len(), regions.len());
+    let missing: Vec<String> = missing_fr.into_iter().chain(missing_us).collect();
     let all: Vec<Item> = pays.into_iter().chain(regions).chain(states).collect();
-    if counts != (50, 18) {
+    if !missing.is_empty() {
         // Enregistré quand même, mais refait au lancement suivant.
         ctx.db.save_step("", &all)?;
-        return Err(format!(
-            "Wikidata : {} États trouvés sur 50, {} régions sur 18",
-            counts.0, counts.1
-        )
-        .into());
+        return Err(format!("Wikidata : codes introuvables : {}", missing.join(", ")).into());
     }
     ctx.db.save_step(&step, &all)?;
     Ok(())
