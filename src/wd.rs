@@ -6,25 +6,54 @@ use std::collections::{HashMap, HashSet};
 
 use crate::http::{self, Body, Fail};
 
-const ENDPOINT: &str = "https://query.wikidata.org/sparql";
+/// Le service Wikidata actuel, puis le nouveau (qui le remplace en 2026-2027) :
+/// si le premier ne répond plus ou a déménagé, le second prend le relais.
+const ENDPOINTS: [&str; 2] = [
+    "https://query.wikidata.org/sparql",
+    "https://query-next.wikidata.org/sparql",
+];
 const ENTITY: &str = "http://www.wikidata.org/entity/Q";
 
 pub type Row = HashMap<String, String>;
 
+/// Préfixes déclarés dans chaque demande : l'ancien service Wikidata les
+/// connaît d'office, le nouveau (SPARQL standard) non.
+const PREFIXES: &str = "PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX p: <http://www.wikidata.org/prop/>
+PREFIX ps: <http://www.wikidata.org/prop/statement/>
+PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX schema: <http://schema.org/>
+";
+
 /// Résultat d'une demande : `None` si elle a pris trop de temps (à découper).
 pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
-    let form = [("query", sparql), ("format", "json")];
-    let bytes = match http::request(
-        "POST",
-        ENDPOINT,
-        &[("Accept", "application/sparql-results+json")],
-        Body::Form(&form),
-        false,
-    ) {
-        Ok(b) => b,
-        // 500 : calcul trop long (limite de 60 s par demande).
-        Err(Fail::Status(500, _)) => return Ok(None),
-        Err(f) => return Err(f.text(ENDPOINT)),
+    let full = format!("{PREFIXES}{sparql}");
+    let form = [("query", full.as_str()), ("format", "json")];
+    let mut last = String::new();
+    let mut answer = None;
+    for endpoint in ENDPOINTS {
+        match http::request(
+            "POST",
+            endpoint,
+            &[("Accept", "application/sparql-results+json")],
+            Body::Form(&form),
+            false,
+        ) {
+            Ok(b) => {
+                answer = Some(b);
+                break;
+            }
+            // Calcul trop long (limite de temps par demande) : à découper.
+            Err(Fail::Status(code, msg)) if code == 500 || too_long(&msg) => return Ok(None),
+            Err(f) => last = f.text(endpoint),
+        }
+    }
+    let Some(bytes) = answer else {
+        return Err(last);
     };
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(j) => j,
@@ -46,6 +75,12 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
         })
         .collect();
     Ok(Some(rows))
+}
+
+/// Le message dit-il que la demande a pris trop de temps ?
+fn too_long(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("timeout") || m.contains("timed out") || m.contains("time limit")
 }
 
 /// Une demande qui doit aboutir (petite liste) : trop longue = erreur.
