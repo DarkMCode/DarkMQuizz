@@ -227,20 +227,27 @@ fn simple_places(
 ) -> Result<(Vec<Item>, Vec<String>), String> {
     let rows = wd::query_all(list_query, theme)?;
     // Élément → son code accepté (un élément peut en avoir plusieurs).
-    let mut codes: HashMap<u32, String> = HashMap::new();
+    // Élément → (code accepté, nom), d'après la liste elle-même : un élément
+    // de la liste n'est jamais perdu, même si sa fiche ne revient pas.
+    let mut codes: HashMap<u32, (String, String)> = HashMap::new();
     for r in &rows {
         if let (Some(q), Some(c)) = (r.get("q").and_then(|v| wd::qid(v)), r.get("c")) {
             if subset(c).is_some() {
-                codes.insert(q, c.clone());
+                let name = r
+                    .get("l")
+                    .filter(|l| !l.is_empty())
+                    .or_else(|| r.get("le"))
+                    .cloned()
+                    .unwrap_or_default();
+                let entry = codes.entry(q).or_insert((c.clone(), String::new()));
+                entry.0 = c.clone();
+                if entry.1.is_empty() {
+                    entry.1 = name;
+                }
             }
         }
     }
     let fields = [
-        Field {
-            name: "n",
-            path: "",
-            kind: Kind::Label,
-        },
         Field {
             name: "a",
             path: "",
@@ -258,36 +265,42 @@ fn simple_places(
         },
     ];
     let mut ids: Vec<u32> = codes.keys().copied().collect();
-    ids.sort_unstable();
-    let mut records = wd::fetch(&ids, &fields)?;
-    records.retain(|r| !r.label("n").is_empty());
     // Un seul élément par code (le plus visité).
-    records.sort_by_key(|r| (std::cmp::Reverse(views_of(views, r.qid)), r.qid));
+    ids.sort_by_key(|q| (std::cmp::Reverse(views_of(views, *q)), *q));
     let mut seen = std::collections::HashSet::new();
-    records.retain(|r| seen.insert(codes[&r.qid].clone()));
+    ids.retain(|q| seen.insert(codes[q].0.clone()));
     let missing: Vec<String> = expected
         .iter()
         .filter(|c| !seen.contains(**c))
         .map(|c| c.to_string())
         .collect();
-    let refs: Vec<u32> = records.iter().flat_map(|r| r.qids("cap")).collect();
+    let records: HashMap<u32, wd::Record> = wd::fetch(&ids, &fields)?
+        .into_iter()
+        .map(|r| (r.qid, r))
+        .collect();
+    let refs: Vec<u32> = records.values().flat_map(|r| r.qids("cap")).collect();
     let labels = wd::labels(&refs)?;
-    let items = records
+    let items = ids
         .iter()
-        .filter_map(|r| {
-            let code = codes[&r.qid].as_str();
+        .filter_map(|q| {
+            let (code, name) = &codes[q];
+            let r = records.get(q);
             let data = json!({
                 "code": code,
-                "autres_noms": r.list("a"),
-                "chefs_lieux": names(&labels, &r.qids("cap")),
-                "population": r.get("pop").parse::<f64>().ok().map(|p| p as u64),
+                "autres_noms": r.map(|r| r.list("a")).unwrap_or_default(),
+                "chefs_lieux": r.map(|r| names(&labels, &r.qids("cap"))).unwrap_or_default(),
+                "population": r.and_then(|r| r.get("pop").parse::<f64>().ok()).map(|p| p as u64),
             });
             Some(Item {
                 theme,
                 subset: subset(code)?,
-                id: format!("Q{}", r.qid),
-                name: r.label("n"),
-                notoriety: views_of(views, r.qid),
+                id: format!("Q{q}"),
+                name: if name.is_empty() {
+                    code.clone()
+                } else {
+                    name.clone()
+                },
+                notoriety: views_of(views, *q),
                 link: String::new(),
                 data: data.to_string(),
             })
@@ -309,7 +322,9 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let (regions, missing_fr) = simple_places(
         &views,
         "regions_fr",
-        "SELECT ?q ?c WHERE { ?q wdt:P2585 ?c . FILTER NOT EXISTS { ?q wdt:P576 [] } }",
+        "SELECT ?q ?c ?l ?le WHERE { ?q wdt:P2585 ?c . FILTER NOT EXISTS { ?q wdt:P576 [] } \
+         OPTIONAL { ?q rdfs:label ?l . FILTER(LANG(?l) = \"fr\") } \
+         OPTIONAL { ?q rdfs:label ?le . FILTER(LANG(?le) = \"en\") } }",
         &fr_codes,
         |code| fr_codes.contains(&code).then(|| "toutes".to_owned()),
     )?;
@@ -323,8 +338,10 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let (states, missing_us) = simple_places(
         &views,
         "etats_us",
-        "SELECT ?q ?c WHERE { ?q wdt:P300 ?c . FILTER(STRSTARTS(?c, \"US-\")) \
-         FILTER NOT EXISTS { ?q wdt:P576 [] } }",
+        "SELECT ?q ?c ?l ?le WHERE { ?q wdt:P300 ?c . FILTER(STRSTARTS(?c, \"US-\")) \
+         FILTER NOT EXISTS { ?q wdt:P576 [] } \
+         OPTIONAL { ?q rdfs:label ?l . FILTER(LANG(?l) = \"fr\") } \
+         OPTIONAL { ?q rdfs:label ?le . FILTER(LANG(?le) = \"en\") } }",
         &us_refs,
         |code| {
             let postal = code.strip_prefix("US-")?;
