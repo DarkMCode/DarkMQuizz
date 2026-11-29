@@ -285,7 +285,7 @@ fn simple_places(
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
-    let step = format!("geo:{}-{:02}", ctx.year, ctx.month);
+    let step = format!("geo2:{}-{:02}", ctx.year, ctx.month);
     if ctx.db.done(&step)? {
         println!("Déjà à jour ce mois-ci.");
         return Ok(());
@@ -309,7 +309,8 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let states = simple_places(
         &views,
         "etats_us",
-        "SELECT DISTINCT ?q WHERE { ?q wdt:P31 wd:Q35657 . FILTER NOT EXISTS { ?q wdt:P576 [] } }",
+        "SELECT DISTINCT ?q WHERE { ?q wdt:P300 ?c . FILTER(STRSTARTS(?c, \"US-\")) \
+         FILTER NOT EXISTS { ?q wdt:P576 [] } }",
         "wdt:P300",
         |code| {
             let postal = code.strip_prefix("US-")?;
@@ -322,14 +323,16 @@ pub fn build(ctx: &mut Ctx) -> Res {
     println!("États américains : {}", states.len());
     let counts = (states.len(), regions.len());
     let all: Vec<Item> = pays.into_iter().chain(regions).chain(states).collect();
-    ctx.db.save_step(&step, &all)?;
     if counts != (50, 18) {
+        // Enregistré quand même, mais refait au lancement suivant.
+        ctx.db.save_step("", &all)?;
         return Err(format!(
-            "Wikidata : {} États (50 attendus), {} régions (18 attendues)",
+            "Wikidata : {} États trouvés sur 50, {} régions sur 18",
             counts.0, counts.1
         )
         .into());
     }
+    ctx.db.save_step(&step, &all)?;
     Ok(())
 }
 
