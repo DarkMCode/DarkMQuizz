@@ -1,0 +1,345 @@
+//! Accès au réseau, en respectant les limites de chaque site :
+//! - un écart minimum entre deux demandes au même site ;
+//! - les temps d'attente demandés par le site (« Retry-After ») ;
+//! - Wikidata : au plus 45 s de calcul par minute (limite : 60 s) ;
+//! - nouvelles tentatives en cas de surcharge ou de coupure.
+//!
+//! Les gros fichiers (visites, correspondances) sont téléchargés sur le disque
+//! par `curl` (reprise possible en cas de coupure), puis lus ligne par ligne.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Présentation demandée par Wikimédia (nom de l'outil + contact).
+pub const USER_AGENT: &str =
+    "DarkMQuizzBase/1.0 (https://github.com/DarkMCode/DarkMQuizz; darkmquizz@gmail.com)";
+
+/// Taille maximale d'une réponse lue en mémoire.
+const MAX_BODY: u64 = 512 * 1024 * 1024;
+/// Nombre de nouvelles tentatives (surcharge, coupure).
+const RETRIES: u32 = 6;
+/// Temps de calcul Wikidata autorisé par minute.
+const WIKIDATA_BUDGET: Duration = Duration::from_secs(45);
+
+/// Échec d'une demande.
+#[derive(Debug)]
+pub enum Fail {
+    /// La page n'existe pas (404, 410).
+    NotFound,
+    /// Le site a répondu par une erreur (code, début du message).
+    Status(u16, String),
+    /// Pas de réponse (réseau).
+    Network(String),
+}
+
+impl Fail {
+    pub fn text(&self, url: &str) -> String {
+        let site = host(url);
+        match self {
+            Fail::NotFound => format!("{site} : page introuvable ({url})"),
+            Fail::Status(code, msg) => format!("{site} : erreur {code} {msg}"),
+            Fail::Network(e) => format!("{site} : pas de réponse ({e})"),
+        }
+    }
+}
+
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .user_agent(USER_AGENT)
+            .timeout_connect(Duration::from_secs(30))
+            .timeout_read(Duration::from_secs(180))
+            .build()
+    })
+}
+
+pub fn host(url: &str) -> &str {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+/// Écart minimum entre deux demandes à un même site.
+fn interval(host: &str) -> Duration {
+    let ms = match host {
+        "api.themoviedb.org" => 60,
+        "api.igdb.com" => 300,
+        "api.deezer.com" => 130,
+        "api.inaturalist.org" => 1100,
+        "pokeapi.co" => 100,
+        "query.wikidata.org" => 200,
+        _ => 1000,
+    };
+    Duration::from_millis(ms)
+}
+
+/// Prochain moment autorisé, par site.
+fn turns() -> &'static Mutex<HashMap<String, Instant>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+
+/// Attend son tour pour ce site, puis réserve le suivant.
+fn wait_turn(host: &str) {
+    let wait = {
+        let mut turns = turns().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let next = turns.get(host).copied().unwrap_or(now).max(now);
+        turns.insert(host.to_owned(), next + interval(host));
+        next - now
+    };
+    if !wait.is_zero() {
+        thread::sleep(wait);
+    }
+}
+
+/// Bloque ce site pendant `wait` (temps demandé par le site).
+fn block(host: &str, wait: Duration) {
+    let mut turns = turns().lock().unwrap_or_else(|e| e.into_inner());
+    let until = Instant::now() + wait;
+    let next = turns.entry(host.to_owned()).or_insert(until);
+    *next = (*next).max(until);
+}
+
+/// Temps de calcul Wikidata de la dernière minute.
+fn wikidata_window() -> &'static Mutex<VecDeque<(Instant, Duration)>> {
+    static WINDOW: OnceLock<Mutex<VecDeque<(Instant, Duration)>>> = OnceLock::new();
+    WINDOW.get_or_init(Default::default)
+}
+
+fn wikidata_wait() {
+    loop {
+        let wait = {
+            let mut window = wikidata_window().lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            while window
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(60))
+            {
+                window.pop_front();
+            }
+            let used: Duration = window.iter().map(|(_, d)| *d).sum();
+            if used < WIKIDATA_BUDGET {
+                return;
+            }
+            window
+                .front()
+                .map(|(t, _)| Duration::from_secs(61).saturating_sub(now.duration_since(*t)))
+                .unwrap_or(Duration::from_secs(1))
+        };
+        thread::sleep(wait.max(Duration::from_millis(200)));
+    }
+}
+
+fn wikidata_record(spent: Duration) {
+    let mut window = wikidata_window().lock().unwrap_or_else(|e| e.into_inner());
+    window.push_back((Instant::now(), spent));
+}
+
+/// Corps d'une demande.
+pub enum Body<'a> {
+    Empty,
+    Form(&'a [(&'a str, &'a str)]),
+    Text(&'a str),
+}
+
+/// Une demande, avec attentes et nouvelles tentatives.
+/// `retry_500` : refaire aussi la demande en cas d'erreur 500 (pas pour
+/// Wikidata, où 500 veut dire « trop long » : la demande doit être découpée).
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+    retry_500: bool,
+) -> Result<Vec<u8>, Fail> {
+    let site = host(url).to_owned();
+    let wikidata = site == "query.wikidata.org";
+    let mut attempt = 0;
+    loop {
+        if wikidata {
+            wikidata_wait();
+        }
+        wait_turn(&site);
+        let mut req = agent().request(method, url);
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let start = Instant::now();
+        let result = match body {
+            Body::Empty => req.call(),
+            Body::Form(form) => req.send_form(form),
+            Body::Text(text) => req.send_string(text),
+        };
+        let outcome = match result {
+            Ok(resp) => {
+                let mut buf = Vec::new();
+                match resp.into_reader().take(MAX_BODY).read_to_end(&mut buf) {
+                    Ok(_) => Ok(buf),
+                    Err(e) => Err((None, Fail::Network(e.to_string()))),
+                }
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_after = resp
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let text = resp.into_string().unwrap_or_default();
+                let short: String = text.chars().take(300).collect();
+                let fail = match code {
+                    404 | 410 => Fail::NotFound,
+                    _ => Fail::Status(code, short.trim().to_owned()),
+                };
+                Err((retry_after, fail))
+            }
+            Err(ureq::Error::Transport(t)) => Err((None, Fail::Network(t.to_string()))),
+        };
+        if wikidata {
+            wikidata_record(start.elapsed());
+        }
+        match outcome {
+            Ok(buf) => return Ok(buf),
+            Err((retry_after, fail)) => {
+                let again = match &fail {
+                    Fail::NotFound => false,
+                    Fail::Status(code, _) => {
+                        matches!(code, 408 | 429 | 502 | 503 | 504) || (*code >= 500 && retry_500)
+                    }
+                    Fail::Network(_) => true,
+                };
+                if !again || attempt >= RETRIES {
+                    return Err(fail);
+                }
+                // Le temps demandé par le site, sinon de plus en plus long
+                // (5 s, 10 s, 20 s… jusqu'à 5 min).
+                let wait = retry_after.unwrap_or(5u64 << attempt).clamp(5, 300);
+                block(&site, Duration::from_secs(wait));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// GET, réponse JSON.
+pub fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<serde_json::Value, String> {
+    let bytes = request("GET", url, headers, Body::Empty, true).map_err(|f| f.text(url))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{} : réponse illisible ({e})", host(url)))
+}
+
+/// GET, réponse JSON ; `None` si la page n'existe pas.
+pub fn get_json_opt(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<Option<serde_json::Value>, String> {
+    match request("GET", url, headers, Body::Empty, true) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{} : réponse illisible ({e})", host(url))),
+        Err(Fail::NotFound) => Ok(None),
+        Err(f) => Err(f.text(url)),
+    }
+}
+
+/// POST d'un texte, réponse JSON.
+pub fn post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Result<serde_json::Value, String> {
+    let bytes = request("POST", url, headers, Body::Text(body), true).map_err(|f| f.text(url))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{} : réponse illisible ({e})", host(url)))
+}
+
+/// Le fichier existe-t-il sur le site ?
+pub fn exists(url: &str) -> Result<bool, String> {
+    match request("HEAD", url, &[], Body::Empty, true) {
+        Ok(_) => Ok(true),
+        Err(Fail::NotFound) => Ok(false),
+        Err(f) => Err(f.text(url)),
+    }
+}
+
+/// Télécharge un gros fichier sur le disque avec `curl` (reprend là où le
+/// téléchargement s'était coupé). `false` si le fichier n'existe pas.
+pub fn download(url: &str, path: &Path) -> Result<bool, String> {
+    if !exists(url)? {
+        return Ok(false);
+    }
+    let site = host(url).to_owned();
+    for attempt in 0..RETRIES {
+        wait_turn(&site);
+        let status = Command::new("curl")
+            .args(["-sS", "-f", "-L", "-C", "-", "-A", USER_AGENT, "-o"])
+            .arg(path)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("curl introuvable : {e}"))?;
+        if status.success() {
+            return Ok(true);
+        }
+        // 33 : le serveur ne sait pas reprendre ; on recommence de zéro.
+        if status.code() == Some(33) {
+            let _ = std::fs::remove_file(path);
+        }
+        thread::sleep(Duration::from_secs(30 << attempt.min(3)));
+    }
+    Err(format!("{site} : téléchargement impossible ({url})"))
+}
+
+/// Lit un fichier compressé ligne par ligne (`lbzip2` ou `gzip` pour
+/// décompresser). `f` reçoit chaque ligne, sans le retour à la ligne.
+pub fn read_lines(
+    path: &Path,
+    decompressor: &str,
+    mut f: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut child = Command::new(decompressor)
+        .arg("-dc")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{decompressor} introuvable : {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{decompressor} : pas de sortie"))?;
+    let mut reader = BufReader::with_capacity(4 << 20, stdout);
+    let mut line = Vec::with_capacity(1 << 20);
+    let mut result = Ok(());
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                    line.pop();
+                }
+                if let Err(e) = f(&line) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            Err(e) => {
+                result = Err(format!("lecture de {} : {e}", path.display()));
+                break;
+            }
+        }
+    }
+    drop(reader);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    result?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} : fichier abîmé ({decompressor})",
+            path.display()
+        ))
+    }
+}

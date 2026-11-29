@@ -1,0 +1,312 @@
+//! Demandes à Wikidata (service SPARQL), dans les limites du site : au plus
+//! 45 s de calcul par minute (voir `http`), demandes par lots, et un lot trop
+//! long est coupé en deux plutôt que redemandé tel quel.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::http::{self, Body, Fail};
+
+const ENDPOINT: &str = "https://query.wikidata.org/sparql";
+const ENTITY: &str = "http://www.wikidata.org/entity/Q";
+
+pub type Row = HashMap<String, String>;
+
+/// Résultat d'une demande : `None` si elle a pris trop de temps (à découper).
+pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
+    let form = [("query", sparql), ("format", "json")];
+    let bytes = match http::request(
+        "POST",
+        ENDPOINT,
+        &[("Accept", "application/sparql-results+json")],
+        Body::Form(&form),
+        false,
+    ) {
+        Ok(b) => b,
+        // 500 : calcul trop long (limite de 60 s par demande).
+        Err(Fail::Status(500, _)) => return Ok(None),
+        Err(f) => return Err(f.text(ENDPOINT)),
+    };
+    let json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(j) => j,
+        // Une réponse coupée (temps dépassé au milieu de l'envoi).
+        Err(_) => return Ok(None),
+    };
+    let rows = json["results"]["bindings"]
+        .as_array()
+        .ok_or("Wikidata : réponse inattendue")?
+        .iter()
+        .map(|b| {
+            b.as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v["value"].as_str()?.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(Some(rows))
+}
+
+/// Une demande qui doit aboutir (petite liste) : trop longue = erreur.
+pub fn query_all(sparql: &str, what: &str) -> Result<Vec<Row>, String> {
+    query(sparql)?.ok_or_else(|| format!("Wikidata : demande trop longue ({what})"))
+}
+
+/// « http://www.wikidata.org/entity/Q42 » → 42.
+pub fn qid(value: &str) -> Option<u32> {
+    value.strip_prefix(ENTITY)?.parse().ok()
+}
+
+pub fn values(qids: &[u32]) -> String {
+    let mut out = String::with_capacity(qids.len() * 11);
+    for q in qids {
+        out.push_str("wd:Q");
+        out.push_str(&q.to_string());
+        out.push(' ');
+    }
+    out
+}
+
+/// Vérification de départ.
+pub fn check() -> Result<(), String> {
+    let rows = query_all(
+        "SELECT ?c WHERE { wd:Q42 wdt:P31 ?c } LIMIT 1",
+        "vérification",
+    )?;
+    if rows.is_empty() {
+        Err("Wikidata : réponse vide".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// La classe et toutes ses sous-classes.
+pub fn closure(root: u32) -> Result<HashSet<u32>, String> {
+    let rows = query_all(
+        &format!("SELECT ?c WHERE {{ ?c wdt:P279* wd:Q{root} }}"),
+        &format!("sous-classes de Q{root}"),
+    )?;
+    let mut set: HashSet<u32> = rows.iter().filter_map(|r| qid(r.get("c")?)).collect();
+    set.insert(root);
+    Ok(set)
+}
+
+/// Trouve des éléments par leur nom anglais exact (ex. « rock music ») ;
+/// en cas d'homonymes, le plus présent dans les Wikipédias. `extra` :
+/// condition en plus sur `?i` (ex. « ?i wdt:P31 wd:Q188451 . »).
+pub fn by_english_name(names: &[&str], extra: &str) -> Result<HashMap<String, u32>, String> {
+    let list: Vec<String> = names
+        .iter()
+        .map(|n| format!("\"{}\"@en", n.replace('"', "\\\"")))
+        .collect();
+    let rows = query_all(
+        &format!(
+            "SELECT ?n ?i ?s WHERE {{ VALUES ?n {{ {} }} ?i rdfs:label ?n . {extra} \
+             ?i wikibase:sitelinks ?s . }}",
+            list.join(" ")
+        ),
+        "noms anglais",
+    )?;
+    let mut best: HashMap<String, (u32, u64)> = HashMap::new();
+    for r in &rows {
+        let (Some(n), Some(i), Some(s)) = (
+            r.get("n"),
+            r.get("i").and_then(|v| qid(v)),
+            r.get("s").and_then(|v| v.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let e = best.entry(n.clone()).or_insert((i, s));
+        if s > e.1 {
+            *e = (i, s);
+        }
+    }
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !best.contains_key(*n))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("Wikidata : introuvable : {}", missing.join(", ")));
+    }
+    Ok(best.into_iter().map(|(n, (i, _))| (n, i)).collect())
+}
+
+/// Une valeur à lire pour chaque élément.
+pub struct Field {
+    pub name: &'static str,
+    /// Le chemin depuis `?q` (ex. « wdt:P106 »). Vide pour les noms.
+    pub path: &'static str,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Toutes les valeurs, séparées par « | ».
+    All,
+    /// Une valeur au hasard.
+    One,
+    /// La plus petite année.
+    Year,
+    /// Le nom en français (sinon en anglais).
+    Label,
+    /// Les autres noms en français.
+    Aliases,
+    /// Toutes les valeurs actuelles de la propriété `path` (ex. « P36 ») :
+    /// ni dépréciées, ni terminées (date de fin).
+    Current,
+}
+
+fn field_query(qids: &[u32], fields: &[Field]) -> String {
+    let mut select = String::from("?q");
+    let mut body = String::new();
+    for f in fields {
+        let v = format!("?v_{}", f.name);
+        match f.kind {
+            Kind::All => {
+                select.push_str(&format!(
+                    " (GROUP_CONCAT(DISTINCT STR({v}); separator=\"|\") AS ?{})",
+                    f.name
+                ));
+                body.push_str(&format!("OPTIONAL {{ ?q {} {v} . }}\n", f.path));
+            }
+            Kind::One => {
+                select.push_str(&format!(" (SAMPLE(STR({v})) AS ?{})", f.name));
+                body.push_str(&format!("OPTIONAL {{ ?q {} {v} . }}\n", f.path));
+            }
+            Kind::Year => {
+                select.push_str(&format!(" (MIN(YEAR({v})) AS ?{})", f.name));
+                body.push_str(&format!("OPTIONAL {{ ?q {} {v} . }}\n", f.path));
+            }
+            Kind::Label => {
+                select.push_str(&format!(
+                    " (SAMPLE(?fr_{n}) AS ?{n}) (SAMPLE(?en_{n}) AS ?{n}_en)",
+                    n = f.name
+                ));
+                body.push_str(&format!(
+                    "OPTIONAL {{ ?q rdfs:label ?fr_{n} . FILTER(LANG(?fr_{n}) = \"fr\") }}\n\
+                     OPTIONAL {{ ?q rdfs:label ?en_{n} . FILTER(LANG(?en_{n}) = \"en\") }}\n",
+                    n = f.name
+                ));
+            }
+            Kind::Aliases => {
+                select.push_str(&format!(
+                    " (GROUP_CONCAT(DISTINCT STR({v}); separator=\"|\") AS ?{})",
+                    f.name
+                ));
+                body.push_str(&format!(
+                    "OPTIONAL {{ ?q skos:altLabel {v} . FILTER(LANG({v}) = \"fr\") }}\n"
+                ));
+            }
+            Kind::Current => {
+                select.push_str(&format!(
+                    " (GROUP_CONCAT(DISTINCT STR({v}); separator=\"|\") AS ?{})",
+                    f.name
+                ));
+                body.push_str(&format!(
+                    "OPTIONAL {{ ?q p:{p} ?s_{n} . ?s_{n} ps:{p} {v} . \
+                     FILTER NOT EXISTS {{ ?s_{n} pq:P582 [] }} \
+                     FILTER NOT EXISTS {{ ?s_{n} wikibase:rank wikibase:DeprecatedRank }} }}\n",
+                    p = f.path,
+                    n = f.name
+                ));
+            }
+        }
+    }
+    format!(
+        "SELECT {select} WHERE {{\nVALUES ?q {{ {} }}\n{body}}} GROUP BY ?q",
+        values(qids)
+    )
+}
+
+/// Une fiche lue : chaque champ et ses valeurs.
+pub struct Record {
+    pub qid: u32,
+    pub fields: HashMap<String, String>,
+}
+
+impl Record {
+    /// Valeur brute d'un champ (vide si absent).
+    pub fn get(&self, name: &str) -> &str {
+        self.fields.get(name).map(String::as_str).unwrap_or("")
+    }
+    /// Toutes les valeurs d'un champ « All ».
+    pub fn list(&self, name: &str) -> Vec<&str> {
+        self.get(name)
+            .split('|')
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    /// Les valeurs « Q… » d'un champ, en numéros.
+    pub fn qids(&self, name: &str) -> Vec<u32> {
+        self.list(name).into_iter().filter_map(qid).collect()
+    }
+    /// Nom en français, sinon en anglais.
+    pub fn label(&self, name: &str) -> String {
+        let fr = self.get(name);
+        if fr.is_empty() {
+            self.get(&format!("{name}_en")).to_owned()
+        } else {
+            fr.to_owned()
+        }
+    }
+    pub fn year(&self, name: &str) -> Option<i32> {
+        self.get(name).parse().ok()
+    }
+}
+
+/// Lit les champs d'une liste d'éléments, par lots (coupés en deux s'ils
+/// prennent trop de temps).
+pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
+    let mut out = Vec::with_capacity(qids.len());
+    let mut stack: Vec<&[u32]> = vec![qids];
+    while let Some(part) = stack.pop() {
+        if part.is_empty() {
+            continue;
+        }
+        match query(&field_query(part, fields))? {
+            Some(rows) => {
+                for r in rows {
+                    let Some(q) = r.get("q").and_then(|v| qid(v)) else {
+                        continue;
+                    };
+                    let mut fields = r;
+                    fields.remove("q");
+                    out.push(Record { qid: q, fields });
+                }
+            }
+            None if part.len() > 1 => {
+                let (a, b) = part.split_at(part.len() / 2);
+                stack.push(a);
+                stack.push(b);
+            }
+            None => {
+                return Err(format!("Wikidata : fiche Q{} trop longue à lire", part[0]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Noms (français, sinon anglais) d'éléments.
+pub fn labels(qids: &[u32]) -> Result<HashMap<u32, String>, String> {
+    let mut out = HashMap::new();
+    for chunk in qids.chunks(2000) {
+        let records = fetch(
+            chunk,
+            &[Field {
+                name: "l",
+                path: "",
+                kind: Kind::Label,
+            }],
+        )?;
+        for r in records {
+            let l = r.label("l");
+            if !l.is_empty() {
+                out.insert(r.qid, l);
+            }
+        }
+    }
+    Ok(out)
+}

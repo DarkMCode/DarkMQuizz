@@ -1,0 +1,330 @@
+//! Musique (Deezer) : **tous** les artistes connus de Wikidata qui ont une
+//! page Deezer, avec leurs fans (la notoriété), et tous leurs albums, avec
+//! leurs fans. Style ▶ sous-style : les genres Wikidata de l'artiste (le
+//! sous-style) et les grands styles dont ils font partie.
+//!
+//! Sous-ensembles : `artistes` par style et sous-style ; `albums` par style,
+//! sous-style et décennie. Revu tous les trois mois (les fans changent).
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::json;
+
+use crate::{
+    db::Item,
+    http, time_left,
+    wd::{self, Field, Kind},
+    Ctx, Res,
+};
+
+const API: &str = "https://api.deezer.com";
+
+/// Grands styles (noms anglais Wikidata) ; leurs sous-genres comptent aussi.
+const STYLES: &[&str] = &[
+    "rock music",
+    "pop music",
+    "hip hop music",
+    "electronic music",
+    "jazz",
+    "classical music",
+    "heavy metal",
+    "reggae",
+    "soul music",
+    "country music",
+    "blues",
+    "punk rock",
+    "folk music",
+    "rhythm and blues",
+    "funk",
+    "disco",
+    "chanson",
+    "world music",
+    "Latin music",
+    "gospel music",
+];
+
+pub fn check() -> Result<(), String> {
+    let json = http::get_json(&format!("{API}/genre"), &[])?;
+    if json["data"].as_array().is_some_and(|d| !d.is_empty()) {
+        Ok(())
+    } else {
+        Err("Deezer : réponse inattendue".into())
+    }
+}
+
+/// Une demande Deezer : `None` si l'élément n'existe plus. Deezer signale
+/// ses limites dans la réponse (code 4) : on attend et on recommence.
+fn get(url: &str) -> Result<Option<serde_json::Value>, String> {
+    for attempt in 0..6u32 {
+        let Some(json) = http::get_json_opt(url, &[])? else {
+            return Ok(None);
+        };
+        match json["error"]["code"].as_u64() {
+            None => return Ok(Some(json)),
+            Some(800) => return Ok(None),
+            Some(4) | Some(700) => {
+                std::thread::sleep(std::time::Duration::from_secs(5 << attempt.min(4)));
+            }
+            Some(code) => {
+                return Err(format!(
+                    "Deezer : erreur {code} {} ({url})",
+                    json["error"]["message"].as_str().unwrap_or_default()
+                ))
+            }
+        }
+    }
+    Err(format!("Deezer : limite toujours atteinte ({url})"))
+}
+
+/// Cycle de trois mois (ex. « 2026-T4 »).
+fn cycle(ctx: &Ctx) -> String {
+    format!("{}-T{}", ctx.year, (ctx.month - 1) / 3 + 1)
+}
+
+/// Liste des artistes : (n° Deezer, « Q-id|genre|genre… »).
+fn artists() -> Res<Vec<(u32, String)>> {
+    let mut by_artist: HashMap<u32, u32> = HashMap::new();
+    for digit in 1..=9 {
+        let rows = wd::query_all(
+            &format!(
+                "SELECT ?q ?d WHERE {{ ?q wdt:P2722 ?d . FILTER(STRSTARTS(?d, \"{digit}\")) }}"
+            ),
+            "artistes Deezer",
+        )?;
+        for r in rows {
+            if let (Some(q), Some(d)) = (
+                r.get("q").and_then(|v| wd::qid(v)),
+                r.get("d").and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                by_artist.insert(d, q);
+            }
+        }
+    }
+    println!("Artistes Deezer dans Wikidata : {}", by_artist.len());
+    let mut qids: Vec<u32> = by_artist.values().copied().collect();
+    qids.sort_unstable();
+    qids.dedup();
+    let field = [Field {
+        name: "g",
+        path: "wdt:P136",
+        kind: Kind::All,
+    }];
+    let mut genres: HashMap<u32, Vec<u32>> = HashMap::new();
+    for chunk in qids.chunks(2000) {
+        time_left()?;
+        for r in wd::fetch(chunk, &field)? {
+            genres.insert(r.qid, r.qids("g"));
+        }
+    }
+    let mut out: Vec<(u32, String)> = by_artist
+        .into_iter()
+        .map(|(d, q)| {
+            let mut info = format!("Q{q}");
+            for g in genres.get(&q).into_iter().flatten() {
+                info.push_str(&format!("|{g}"));
+            }
+            (d, info)
+        })
+        .collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Style ▶ sous-style d'un artiste : toutes les paires.
+fn subsets(genres: &[u32], styles: &[(u32, HashSet<u32>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in genres {
+        let mut matched = false;
+        for (s, set) in styles {
+            if set.contains(g) {
+                out.push(format!("style=Q{s};sous-style=Q{g}"));
+                matched = true;
+            }
+        }
+        if !matched {
+            out.push(format!("style=autre;sous-style=Q{g}"));
+        }
+    }
+    if out.is_empty() {
+        out.push("style=autre;sous-style=aucun".to_owned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn artist_items(
+    deezer_id: u32,
+    info: &str,
+    styles: &[(u32, HashSet<u32>)],
+) -> Result<Vec<Item>, String> {
+    let Some(artist) = get(&format!("{API}/artist/{deezer_id}"))? else {
+        return Ok(Vec::new());
+    };
+    let Some(name) = artist["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut parts = info.split('|');
+    let qid = parts.next().unwrap_or_default().to_owned();
+    let genres: Vec<u32> = parts.filter_map(|g| g.parse().ok()).collect();
+    let sets = subsets(&genres, styles);
+    let fans = artist["nb_fan"].as_u64().unwrap_or(0);
+    let mut out = Vec::new();
+    let data = json!({ "wikidata": qid, "albums": artist["nb_album"] }).to_string();
+    for s in &sets {
+        out.push(Item {
+            theme: "artistes",
+            subset: s.clone(),
+            id: deezer_id.to_string(),
+            name: name.to_owned(),
+            notoriety: fans,
+            link: artist["picture_xl"].as_str().unwrap_or_default().to_owned(),
+            data: data.clone(),
+        });
+    }
+    // Tous ses albums.
+    let mut index = 0;
+    while let Some(page) = get(&format!(
+        "{API}/artist/{deezer_id}/albums?limit=100&index={index}"
+    ))? {
+        let list = page["data"].as_array().cloned().unwrap_or_default();
+        for album in &list {
+            let (Some(id), Some(title)) = (album["id"].as_u64(), album["title"].as_str()) else {
+                continue;
+            };
+            let date = album["release_date"].as_str().unwrap_or_default();
+            let decade = date
+                .get(..4)
+                .and_then(|y| y.parse::<u32>().ok())
+                .map(|y| (y / 10 * 10).to_string())
+                .unwrap_or_else(|| "inconnue".to_owned());
+            let data = json!({
+                "artiste": deezer_id,
+                "date": date,
+                "type": album["record_type"].as_str(),
+            })
+            .to_string();
+            for s in &sets {
+                out.push(Item {
+                    theme: "albums",
+                    subset: format!("{s};decennie={decade}"),
+                    id: id.to_string(),
+                    name: title.trim().to_owned(),
+                    notoriety: album["fans"].as_u64().unwrap_or(0),
+                    // Identifiant de la pochette (le jeu refait l'adresse).
+                    link: album["md5_image"]
+                        .as_str()
+                        .or_else(|| album["cover_xl"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    data: data.clone(),
+                });
+            }
+        }
+        if list.len() < 100 || page["next"].is_null() {
+            break;
+        }
+        index += 100;
+    }
+    Ok(out)
+}
+
+pub fn build(ctx: &mut Ctx) -> Res {
+    let cycle = cycle(ctx);
+    let key = format!("deezer:{cycle}");
+    if ctx.db.done(&format!("{key}:fini"))? {
+        println!("Déjà à jour pour ce trimestre.");
+        return Ok(());
+    }
+    if !ctx.db.done(&format!("{key}:liste"))? {
+        let list = artists()?;
+        ctx.db.add_pending_info(&key, &list)?;
+        ctx.db.mark(&format!("{key}:liste"))?;
+    }
+    // Les grands styles et leurs sous-genres.
+    let names = wd::by_english_name(STYLES, "")?;
+    let mut styles = Vec::new();
+    let mut style_names = Vec::new();
+    for s in STYLES {
+        let q = names[*s];
+        styles.push((q, wd::closure(q)?));
+        style_names.push(q);
+    }
+    let labels = wd::labels(&style_names)?;
+    ctx.db.save_names(
+        &labels
+            .into_iter()
+            .map(|(q, n)| (format!("Q{q}"), n))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut known: HashSet<String> = ctx.db.all_names()?.into_keys().collect();
+    let total = ctx.db.count_candidates(&key, false)?;
+    let mut done = 0u64;
+    loop {
+        time_left()?;
+        let batch = ctx.db.pending_info(&key, 20)?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut items = Vec::new();
+        let mut genres = Vec::new();
+        for (id, info) in &batch {
+            items.extend(artist_items(*id, info, &styles)?);
+            genres.extend(
+                info.split('|')
+                    .skip(1)
+                    .filter_map(|g| g.parse::<u32>().ok()),
+            );
+        }
+        // Noms des sous-styles, pour le jeu.
+        let missing: Vec<u32> = genres
+            .into_iter()
+            .filter(|g| !known.contains(&format!("Q{g}")))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing.is_empty() {
+            let found: Vec<(String, String)> = wd::labels(&missing)?
+                .into_iter()
+                .map(|(q, n)| (format!("Q{q}"), n))
+                .collect();
+            ctx.db.save_names(&found)?;
+            // Même sans nom trouvé, inutile de redemander.
+            known.extend(missing.iter().map(|g| format!("Q{g}")));
+        }
+        let ids: Vec<u32> = batch.iter().map(|(id, _)| *id).collect();
+        ctx.db.save_candidates(&key, &ids, &items)?;
+        done += ids.len() as u64;
+        if done % 1000 < 20 {
+            let pending = ctx.db.count_candidates(&key, true)?;
+            println!(
+                "  [musique] {} / {total} artistes — {} artistes, {} albums",
+                total.saturating_sub(pending),
+                ctx.db.count("artistes")?,
+                ctx.db.count("albums")?
+            );
+        }
+    }
+    ctx.db.mark(&format!("{key}:fini"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styles_et_sous_styles() {
+        let styles = vec![(1, HashSet::from([1, 10, 11])), (2, HashSet::from([2, 11]))];
+        assert_eq!(
+            subsets(&[11], &styles),
+            vec!["style=Q1;sous-style=Q11", "style=Q2;sous-style=Q11"]
+        );
+        assert_eq!(subsets(&[99], &styles), vec!["style=autre;sous-style=Q99"]);
+        assert_eq!(subsets(&[], &styles), vec!["style=autre;sous-style=aucun"]);
+    }
+}
