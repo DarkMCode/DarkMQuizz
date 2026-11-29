@@ -1,0 +1,81 @@
+name: Base de notoriété
+
+# Toutes les 6 heures (et à la demande, bouton « Run workflow »). Chaque
+# lancement reprend là où le précédent s'est arrêté.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+# Jamais deux lancements en même temps.
+concurrency:
+  group: base-notoriete
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Récupération de l'outil
+        uses: actions/checkout@v4
+
+      - name: Outils de décompression et dossier des téléchargements
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q lbzip2
+          sudo mkdir -p /mnt/telechargements
+          sudo chown "$USER" /mnt/telechargements
+
+      - name: Reprise du travail déjà fait
+        uses: actions/cache/restore@v4
+        with:
+          path: travail
+          key: travail-${{ github.run_id }}
+          restore-keys: travail-
+
+      - name: Compilation (gardée d'un lancement à l'autre)
+        uses: Swatinem/rust-cache@v2
+
+      - name: Construction de la base
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+          TEMPS_MAX_MINUTES: "320"
+          DOSSIER_TEMP: /mnt/telechargements
+        run: cargo run --release
+
+      - name: Sauvegarde du travail
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: travail
+          key: travail-${{ github.run_id }}
+
+      - name: Publication de la base (version « base »)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -d sortie ] && [ -n "$(ls -A sortie)" ]; then
+            gzip -9 -f sortie/*
+            gh release view base > /dev/null 2>&1 || \
+              gh release create base --title "Base de notoriété" \
+                --notes "Base de notoriété du jeu DarkMQuizz, mise à jour automatiquement. notoriete.db.gz : la base entière ; ajouts-*.json.gz : ce qui a changé à chaque mise à jour."
+            gh release upload base sortie/* --clobber
+          fi
+
+      - name: Journal des erreurs
+        if: always()
+        run: |
+          if [ -f journal/erreurs.log ] && [ -n "$(git status --porcelain journal)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add journal/erreurs.log
+            git commit -m "Journal des erreurs"
+            git push
+          fi
