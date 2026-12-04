@@ -123,13 +123,15 @@ pub fn by_english_name(names: &[&str], extra: &str) -> Result<HashMap<String, u3
         .collect();
     let rows = query_all(
         &format!(
-            "SELECT ?n ?i ?s WHERE {{ VALUES ?n {{ {} }} ?i rdfs:label ?n . {extra} \
-             ?i wikibase:sitelinks ?s . }}",
+            "SELECT ?n ?i ?s ?k WHERE {{ VALUES ?n {{ {} }} \
+             {{ ?i rdfs:label ?n . BIND(1 AS ?k) }} UNION {{ ?i skos:altLabel ?n . BIND(0 AS ?k) }} \
+             {extra} ?i wikibase:sitelinks ?s . }}",
             list.join(" ")
         ),
         "noms anglais",
     )?;
-    let mut best: HashMap<String, (u32, u64)> = HashMap::new();
+    // Nom principal d'abord, sinon un autre nom ; puis le plus présent.
+    let mut best: HashMap<String, (u32, (u8, u64))> = HashMap::new();
     for r in &rows {
         let (Some(n), Some(i), Some(s)) = (
             r.get("n"),
@@ -138,9 +140,10 @@ pub fn by_english_name(names: &[&str], extra: &str) -> Result<HashMap<String, u3
         ) else {
             continue;
         };
-        let e = best.entry(n.clone()).or_insert((i, s));
-        if s > e.1 {
-            *e = (i, s);
+        let rank = (u8::from(r.get("k").map(String::as_str) == Some("1")), s);
+        let e = best.entry(n.clone()).or_insert((i, rank));
+        if rank > e.1 {
+            *e = (i, rank);
         }
     }
     let missing: Vec<&str> = names

@@ -136,7 +136,7 @@ fn pending_months(ctx: &Ctx) -> Result<Vec<(u32, u32)>, String> {
     // Jusqu'au mois dernier (s'il est déjà publié).
     let last = back(ctx.year, ctx.month, 1);
     while (y, m) <= last {
-        if !ctx.db.done(&format!("vues:{y}-{m:02}"))? {
+        if !ctx.db.done(&format!("vues2:{y}-{m:02}"))? {
             months.push((y, m));
         }
         if m == 12 {
@@ -225,11 +225,30 @@ fn parse_u32(bytes: &[u8]) -> Option<u32> {
 }
 
 /// Correspondances d'une Wikipédia (vide si le fichier n'existe pas).
-fn mapping(db: &str, dir: &Path) -> Result<Mapping, String> {
-    let url = format!("{DUMPS}/{db}/latest/{db}-latest-page_props.sql.gz");
+/// Grandes Wikipédias : sans leurs correspondances, les visites seraient
+/// fausses ; leur absence est une erreur.
+const MAJOR: &[&str] = &[
+    "enwiki", "frwiki", "dewiki", "eswiki", "itwiki", "jawiki", "ruwiki", "ptwiki", "zhwiki",
+    "nlwiki", "plwiki", "arwiki", "svwiki", "ukwiki", "kowiki",
+];
+
+/// Correspondances d'une Wikipédia, d'après le fichier `page_props` du
+/// dossier daté le plus récent (généré le 1er de chaque mois) ; `None` si
+/// aucun des 4 derniers mois n'en a.
+fn mapping(db: &str, dir: &Path, year: u32, month: u32) -> Result<Option<Mapping>, String> {
     let path = dir.join(format!("{db}-page_props.sql.gz"));
-    if !http::download(&url, &path)? {
-        return Ok(Vec::new());
+    let mut found = false;
+    for k in 0..4 {
+        let (y, m) = back(year, month, k);
+        let date = format!("{y}{m:02}01");
+        let url = format!("{DUMPS}/{db}/{date}/{db}-{date}-page_props.sql.gz");
+        if http::download(&url, &path)? {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Ok(None);
     }
     let mut out = Vec::new();
     let result = http::read_lines(&path, "gzip", |line| {
@@ -250,7 +269,7 @@ fn mapping(db: &str, dir: &Path) -> Result<Mapping, String> {
     out.sort_unstable();
     out.dedup_by_key(|(p, _)| *p);
     out.shrink_to_fit();
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// `lbzip2` (rapide) s'il est installé, sinon `bzip2` (toujours présent).
@@ -342,6 +361,13 @@ fn add_month(
         lines / 1_000_000,
         matched / 1_000_000
     );
+    if matched < 1_000_000 {
+        // Rien d'enregistré : le mois sera refait.
+        return Err(format!(
+            "{year}-{month:02} : seulement {matched} visites reliées à Wikidata (bien trop peu)"
+        )
+        .into());
+    }
     Ok(true)
 }
 
@@ -372,7 +398,19 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let mut total = 0usize;
     for (i, (code, db)) in wikis.iter().enumerate() {
         time_left()?;
-        let map = mapping(db, &dir)?;
+        let map = match mapping(db, &dir, ctx.year, ctx.month)? {
+            Some(map) => map,
+            None if MAJOR.contains(&db.as_str()) => {
+                return Err(format!(
+                    "fichier page_props introuvable pour {db} (dossiers datés des 4 derniers mois)"
+                )
+                .into());
+            }
+            None => {
+                println!("  ({db} : pas de fichier page_props, Wikipédia ignorée)");
+                Vec::new()
+            }
+        };
         total += map.len();
         if (i + 1) % 25 == 0 || i + 1 == wikis.len() {
             println!(
@@ -385,6 +423,12 @@ pub fn build(ctx: &mut Ctx) -> Res {
         codes.insert(code.as_bytes().to_vec(), maps.len());
         maps.push(map);
     }
+    if total < 10_000_000 {
+        return Err(format!(
+            "seulement {total} pages reliées à Wikidata pour toutes les Wikipédias (bien trop peu)"
+        )
+        .into());
+    }
 
     // 2. Les mois, un par un (chacun enregistré dès qu'il est fini).
     let mut views = load()?;
@@ -395,7 +439,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
         // Un mois interrompu n'est pas enregistré : il sera refait en entier.
         if add_month(y, m, &codes, &maps, &mut views, &dir)? {
             save(&views)?;
-            ctx.db.mark(&format!("vues:{y}-{m:02}"))?;
+            ctx.db.mark(&format!("vues2:{y}-{m:02}"))?;
         }
     }
     // Les notoriétés des thèmes Wikipédia sont mises à jour par `wikidata`.
