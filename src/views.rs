@@ -155,10 +155,12 @@ type Mapping = Vec<(u32, u32)>;
 /// Lit les champs d'une ligne « INSERT INTO `page_props` VALUES (…),(…); »
 /// et donne (page, nom, valeur) de chaque ligne de la table.
 fn page_props_rows(line: &[u8], mut f: impl FnMut(&[u8], &[u8], &[u8])) {
-    let Some(start) = find(line, b" VALUES ") else {
+    // Les lignes de la table : soit « INSERT … VALUES (…),(…); » sur une
+    // ligne, soit une ligne par rangée « (…), » après un « VALUES » seul.
+    if line.starts_with(b"CREATE") || line.starts_with(b"--") || line.starts_with(b"/*") {
         return;
-    };
-    let mut i = start + 8;
+    }
+    let mut i = find(line, b"VALUES").map(|p| p + 6).unwrap_or(0);
     let n = line.len();
     let mut fields: Vec<&[u8]> = Vec::with_capacity(4);
     while i < n {
@@ -399,6 +401,12 @@ pub fn build(ctx: &mut Ctx) -> Res {
     for (i, (code, db)) in wikis.iter().enumerate() {
         time_left()?;
         let map = match mapping(db, &dir, ctx.year, ctx.month)? {
+            Some(map) if map.is_empty() && MAJOR.contains(&db.as_str()) => {
+                return Err(format!(
+                    "fichier page_props de {db} lu, mais aucun lien page → Wikidata dedans"
+                )
+                .into());
+            }
             Some(map) => map,
             None if MAJOR.contains(&db.as_str()) => {
                 return Err(format!(
@@ -464,6 +472,23 @@ mod tests {
             got,
             vec![(Some(12), b"Q42".to_vec()), (Some(15), b"Q7".to_vec())]
         );
+    }
+
+    #[test]
+    fn lecture_page_props_une_ligne_par_rangee() {
+        let mut got = Vec::new();
+        for line in [
+            &b"INSERT INTO `page_props` VALUES"[..],
+            b"(12,'wikibase_item','Q42',NULL),",
+            b"(15,'displaytitle','x',NULL);",
+        ] {
+            page_props_rows(line, |p, n, v| {
+                if n == b"wikibase_item" {
+                    got.push((parse_u32(p), v.to_vec()));
+                }
+            });
+        }
+        assert_eq!(got, vec![(Some(12), b"Q42".to_vec())]);
     }
 
     #[test]
