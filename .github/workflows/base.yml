@@ -58,11 +58,44 @@ jobs:
           sudo chown "$USER" /mnt/telechargements
 
       - name: Reprise du travail déjà fait
+        id: reprise
         uses: actions/cache/restore@v4
         with:
           path: travail
           key: travail-${{ github.run_id }}
           restore-keys: travail-
+
+      # La base en construction est gardée de façon permanente dans la
+      # version « base » (fichiers travail-<lancement>.tar.zst.*). La mémoire
+      # de GitHub ci-dessus ne sert qu'à aller plus vite : si elle manque ou
+      # si elle est plus ancienne, le travail est repris de la version « base ».
+      - name: Reprise du travail permanent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MEMOIRE: ${{ steps.reprise.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          if ! gh release view base > /dev/null 2>&1; then
+            echo "Pas encore de version « base » : départ du travail présent."
+            exit 0
+          fi
+          permanent=$(gh release view base --json assets --jq '.assets[].name' \
+            | sed -n 's/^travail-\([0-9]*\)\.ok$/\1/p' | sort -n | tail -n 1)
+          memoire=${MEMOIRE#travail-}
+          if [ -z "$permanent" ]; then
+            echo "Pas encore de travail permanent : départ du travail présent."
+          elif [ -n "$memoire" ] && [ "$memoire" -ge "$permanent" ]; then
+            echo "Travail repris (lancement $memoire)."
+          else
+            rm -rf travail /mnt/telechargements/reprise
+            mkdir -p /mnt/telechargements/reprise
+            gh release download base --dir /mnt/telechargements/reprise \
+              --pattern "travail-$permanent.tar.zst.*"
+            cat /mnt/telechargements/reprise/travail-"$permanent".tar.zst.* | zstd -d -q | tar -xf -
+            rm -rf /mnt/telechargements/reprise
+            echo "Travail repris de la version « base » (lancement $permanent)."
+          fi
 
       - name: Compilation (gardée d'un lancement à l'autre)
         uses: Swatinem/rust-cache@v2
@@ -72,7 +105,7 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
           TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
-          TEMPS_MAX_MINUTES: "320"
+          TEMPS_MAX_MINUTES: "300"
           DOSSIER_TEMP: /mnt/telechargements
         run: cargo run --release
 
@@ -82,6 +115,48 @@ jobs:
         with:
           path: travail
           key: travail-${{ github.run_id }}
+
+      # Copie permanente de la base en construction dans la version « base ».
+      # Les morceaux sont envoyés d'abord, la marque « .ok » ensuite : une
+      # copie n'est reprise que si elle est complète. Les anciennes copies
+      # ne sont retirées qu'après.
+      - name: Sauvegarde permanente du travail
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ ! -d travail ] || [ -z "$(ls -A travail)" ]; then exit 0; fi
+          nom=travail-${{ github.run_id }}
+          dossier=/mnt/telechargements/sauvegarde
+          rm -rf "$dossier" && mkdir -p "$dossier"
+          tar -cf - travail | zstd -T0 -3 -q | split -b 1900M -d -a 3 - "$dossier/$nom.tar.zst."
+          touch "$dossier/$nom.ok"
+          gh release view base > /dev/null 2>&1 || \
+            gh release create base --title "Base de notoriété" \
+              --notes "Base de notoriété du jeu DarkMQuizz, mise à jour automatiquement. notoriete.db.gz : la base entière ; ajouts-*.json.gz : ce qui a changé à chaque mise à jour ; travail-* : la base en construction (pour l'outil)."
+          gh release upload base "$dossier"/$nom.tar.zst.* --clobber
+          gh release upload base "$dossier/$nom.ok" --clobber
+          for ancien in $(gh release view base --json assets --jq '.assets[].name' | grep '^travail-' | grep -v "^$nom\."); do
+            gh release delete-asset base "$ancien" --yes
+          done
+          rm -rf "$dossier"
+
+      # Seule la mémoire de ce lancement est gardée (les plus anciennes
+      # prendraient la place de GitHub pour rien).
+      - name: Ménage de la mémoire de GitHub
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh cache list --key "travail-${{ github.run_id }}" --json key --jq '.[].key' | grep -qx "travail-${{ github.run_id }}"; then
+            for ancien in $(gh cache list --key travail- --limit 100 --json key --jq '.[].key' | grep -vx "travail-${{ github.run_id }}"); do
+              gh cache delete "$ancien"
+            done
+          fi
 
       - name: Publication de la base (version « base »)
         if: always()
