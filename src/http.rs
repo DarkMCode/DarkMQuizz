@@ -66,8 +66,8 @@ pub fn host(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
-/// Écart minimum entre deux demandes à un même site.
-fn interval(host: &str) -> Duration {
+/// Écart de départ entre deux demandes à un même site.
+fn base_interval(host: &str) -> Duration {
     let ms = match host {
         "api.themoviedb.org" => 60,
         "api.igdb.com" => 300,
@@ -78,6 +78,56 @@ fn interval(host: &str) -> Duration {
         _ => 1000,
     };
     Duration::from_millis(ms)
+}
+
+/// Plus grand écart possible entre deux demandes à un même site.
+const MAX_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Écart actuel par site : la plupart des sites (Wikimedia…) ne publient pas
+/// leur limite exacte. L'écart double à chaque refus « trop de demandes »
+/// (429), puis redescend doucement à chaque réponse, sans passer sous
+/// l'écart de départ : l'outil trouve seul le rythme juste sous la limite.
+fn intervals() -> &'static Mutex<HashMap<String, Duration>> {
+    static INTERVALS: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
+    INTERVALS.get_or_init(Default::default)
+}
+
+fn interval(host: &str) -> Duration {
+    let map = intervals().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(host)
+        .copied()
+        .unwrap_or_else(|| base_interval(host))
+}
+
+/// Refus « trop de demandes » : écart doublé (au plus `MAX_INTERVAL`).
+fn slow_down(host: &str) {
+    let mut map = intervals().lock().unwrap_or_else(|e| e.into_inner());
+    let current = map
+        .get(host)
+        .copied()
+        .unwrap_or_else(|| base_interval(host));
+    let slower = (current * 2).min(MAX_INTERVAL);
+    if slower != current {
+        println!(
+            "  [{host}] trop de demandes : rythme ralenti à une demande toutes les {:.1} s",
+            slower.as_secs_f64()
+        );
+    }
+    map.insert(host.to_owned(), slower);
+}
+
+/// Réponse reçue : écart réduit de 2 % (jamais sous l'écart de départ).
+fn speed_up(host: &str) {
+    let mut map = intervals().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = map.get(host).copied() {
+        let base = base_interval(host);
+        let faster = current.mul_f64(0.98).max(base);
+        if faster == base {
+            map.remove(host);
+        } else {
+            map.insert(host.to_owned(), faster);
+        }
+    }
 }
 
 /// Prochain moment autorisé, par site.
@@ -210,8 +260,14 @@ pub fn request(
             wikidata_record(start.elapsed());
         }
         match outcome {
-            Ok(buf) => return Ok(buf),
+            Ok(buf) => {
+                speed_up(&site);
+                return Ok(buf);
+            }
             Err((retry_after, fail)) => {
+                if matches!(fail, Fail::Status(429, _)) {
+                    slow_down(&site);
+                }
                 let again = match &fail {
                     Fail::NotFound => false,
                     Fail::Status(code, _) => {
