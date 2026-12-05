@@ -44,3 +44,11 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 * { margin: 0; padding: 0; }
 body { display: flex; flex-direction: column; min-height: 100vh; background: #fff; font: 14px/22px system-ui, -apple-system, 'Segoe UI', Roboto, Lato, Helvetica, Arial, sans-se
 2026-12-05T02:59 UTC  Musique (Deezer) : Wikidata : introuvable : hip hop music, punk rock
+2026-12-05T08:54 UTC  Thèmes Wikidata (célébrités, monuments…) : query-next.wikidata.org : erreur 413 <!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Wikimedia Error</title>
+<style>
+* { margin: 0; padding: 0; }
+body { display: flex; flex-direction: column; min-height: 100vh; background: #fff; font: 14px/22px system-ui, -apple-system, 'Segoe UI', Roboto, Lato, Helvetica, Arial, sans-se
+2026-12-05T08:55 UTC  Musique (Deezer) : Wikidata : introuvable : hip hop music, punk rock
