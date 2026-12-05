@@ -125,6 +125,7 @@ fn items(kind: Kind, genre: u64, results: &[serde_json::Value]) -> Vec<Item> {
                 data: json!({
                     "date": date,
                     "original": r[original_key].as_str(),
+                    "language": r["original_language"].as_str(),
                     "genres": r["genre_ids"],
                 })
                 .to_string(),
