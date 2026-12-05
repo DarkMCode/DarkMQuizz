@@ -119,15 +119,7 @@ pub fn closure(root: u32) -> Result<HashSet<u32>, String> {
     while !level.is_empty() {
         let mut next = Vec::new();
         for chunk in level.chunks(PARENTS) {
-            let values: Vec<String> = chunk.iter().map(|q| format!("wd:Q{q}")).collect();
-            let rows = query_all(
-                &format!(
-                    "SELECT ?c WHERE {{ VALUES ?p {{ {} }} ?c wdt:P279 ?p }}",
-                    values.join(" ")
-                ),
-                &format!("sous-classes de Q{root}"),
-            )?;
-            for c in rows.iter().filter_map(|r| qid(r.get("c")?)) {
+            for c in subclasses(chunk, root)? {
                 if set.insert(c) {
                     next.push(c);
                 }
@@ -136,6 +128,43 @@ pub fn closure(root: u32) -> Result<HashSet<u32>, String> {
         level = next;
     }
     Ok(set)
+}
+
+/// Sous-classes directes d'un paquet de classes. Un paquet refusé (trop
+/// long, trop gros, réponse coupée) est coupé en deux, jusqu'à une seule
+/// classe ; une seule classe refusée est redemandée après une attente (le
+/// service peut être surchargé un moment), puis c'est une erreur.
+fn subclasses(parents: &[u32], root: u32) -> Result<Vec<u32>, String> {
+    const TRIES: u64 = 4;
+    let values: Vec<String> = parents.iter().map(|q| format!("wd:Q{q}")).collect();
+    let sparql = format!(
+        "SELECT ?c WHERE {{ VALUES ?p {{ {} }} ?c wdt:P279 ?p }}",
+        values.join(" ")
+    );
+    for attempt in 1..=TRIES {
+        let rows = query(&sparql).map_err(|e| format!("{e} (sous-classes de Q{root})"))?;
+        if let Some(rows) = rows {
+            return Ok(rows.iter().filter_map(|r| qid(r.get("c")?)).collect());
+        }
+        if parents.len() > 1 {
+            let (a, b) = parents.split_at(parents.len() / 2);
+            let mut out = subclasses(a, root)?;
+            out.extend(subclasses(b, root)?);
+            return Ok(out);
+        }
+        if attempt < TRIES {
+            let wait = 30 * attempt;
+            println!(
+                "  [Wikidata] sous-classes de Q{} refusées : nouvel essai dans {wait} s",
+                parents[0]
+            );
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+    }
+    Err(format!(
+        "Wikidata : demande trop longue (sous-classes de Q{}, famille de Q{root})",
+        parents[0]
+    ))
 }
 
 /// Trouve des éléments par leur nom anglais exact (ex. « rock music ») ;

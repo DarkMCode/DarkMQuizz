@@ -225,6 +225,11 @@ pub fn request(
                 // Le temps demandé par le site, sinon de plus en plus long
                 // (5 s, 10 s, 20 s… jusqu'à 5 min).
                 let wait = retry_after.unwrap_or(5u64 << attempt).clamp(5, 300);
+                println!(
+                    "  [{site}] {} : nouvel essai dans {wait} s ({}/{RETRIES})",
+                    fail.text(url),
+                    attempt + 1
+                );
                 block(&site, Duration::from_secs(wait));
                 attempt += 1;
             }

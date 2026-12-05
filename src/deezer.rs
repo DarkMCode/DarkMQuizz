@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::json;
 
 use crate::{
+    Ctx, Res,
     db::Item,
     http, time_left,
     wd::{self, Field, Kind},
-    Ctx, Res,
 };
 
 const API: &str = "https://api.deezer.com";
@@ -58,9 +58,14 @@ pub fn check() -> Result<(), String> {
 }
 
 /// Une demande Deezer : `None` si l'élément n'existe plus. Deezer signale
-/// ses limites dans la réponse (code 4) : on attend et on recommence.
+/// ses limites dans la réponse (code 4 ou 700) : sa limite se libère au
+/// bout de 5 secondes, donc on attend 5 secondes et on recommence. Les
+/// attentes sont comptées et écrites dans le journal (au plus une ligne
+/// par minute), pour qu'un ralentissement se voie toujours.
 fn get(url: &str) -> Result<Option<serde_json::Value>, String> {
-    for attempt in 0..6u32 {
+    const TRIES: u32 = 12;
+    const PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+    for _ in 0..TRIES {
         let Some(json) = http::get_json_opt(url, &[])? else {
             return Ok(None);
         };
@@ -68,17 +73,35 @@ fn get(url: &str) -> Result<Option<serde_json::Value>, String> {
             None => return Ok(Some(json)),
             Some(800) => return Ok(None),
             Some(4) | Some(700) => {
-                std::thread::sleep(std::time::Duration::from_secs(5 << attempt.min(4)));
+                slowed();
+                std::thread::sleep(PAUSE);
             }
             Some(code) => {
                 return Err(format!(
                     "Deezer : erreur {code} {} ({url})",
                     json["error"]["message"].as_str().unwrap_or_default()
-                ))
+                ));
             }
         }
     }
-    Err(format!("Deezer : limite toujours atteinte ({url})"))
+    Err(format!(
+        "Deezer : limite toujours atteinte après {TRIES} attentes de 5 s ({url})"
+    ))
+}
+
+/// Compte une attente imposée par Deezer ; l'écrit au plus une fois par
+/// minute.
+fn slowed() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static STATE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, count) = state.get_or_insert((Instant::now(), 0));
+    *count += 1;
+    if since.elapsed() >= Duration::from_secs(60) {
+        println!("  [musique] Deezer freine : {count} attentes de 5 s depuis une minute");
+        *state = Some((Instant::now(), 0));
+    }
 }
 
 /// Cycle de trois mois (ex. « 2026-T4 »).
