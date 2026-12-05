@@ -71,7 +71,9 @@ fn too_long(message: &str) -> bool {
 
 /// Une demande qui doit aboutir (petite liste) : trop longue = erreur.
 pub fn query_all(sparql: &str, what: &str) -> Result<Vec<Row>, String> {
-    query(sparql)?.ok_or_else(|| format!("Wikidata : demande trop longue ({what})"))
+    query(sparql)
+        .map_err(|e| format!("{e} ({what})"))?
+        .ok_or_else(|| format!("Wikidata : demande trop longue ({what})"))
 }
 
 /// « http://www.wikidata.org/entity/Q42 » → 42.
@@ -104,12 +106,32 @@ pub fn check() -> Result<(), String> {
 
 /// La classe et toutes ses sous-classes.
 pub fn closure(root: u32) -> Result<HashSet<u32>, String> {
-    let rows = query_all(
-        &format!("SELECT ?c WHERE {{ ?c wdt:P279* wd:Q{root} }}"),
-        &format!("sous-classes de Q{root}"),
-    )?;
-    let mut set: HashSet<u32> = rows.iter().filter_map(|r| qid(r.get("c")?)).collect();
-    set.insert(root);
+    // Niveau par niveau (les sous-classes directes d'un paquet de classes à
+    // la fois) : chaque demande reste petite, même pour les très grandes
+    // familles de classes (« entreprise »…), que le service refuse en une
+    // seule demande.
+    const PARENTS: usize = 200;
+    let mut set: HashSet<u32> = HashSet::from([root]);
+    let mut level: Vec<u32> = vec![root];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for chunk in level.chunks(PARENTS) {
+            let values: Vec<String> = chunk.iter().map(|q| format!("wd:Q{q}")).collect();
+            let rows = query_all(
+                &format!(
+                    "SELECT ?c WHERE {{ VALUES ?p {{ {} }} ?c wdt:P279 ?p }}",
+                    values.join(" ")
+                ),
+                &format!("sous-classes de Q{root}"),
+            )?;
+            for c in rows.iter().filter_map(|r| qid(r.get("c")?)) {
+                if set.insert(c) {
+                    next.push(c);
+                }
+            }
+        }
+        level = next;
+    }
     Ok(set)
 }
 
