@@ -38,7 +38,10 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     ) {
         Ok(b) => b,
         // Calcul trop long (limite de temps par demande) : à découper.
-        Err(Fail::Status(code, msg)) if code == 500 || too_long(&msg) => return Ok(None),
+        // Demande trop grosse pour le service (413) : à découper aussi.
+        Err(Fail::Status(code, msg)) if code == 500 || code == 413 || too_long(&msg) => {
+            return Ok(None);
+        }
         Err(f) => return Err(f.text(ENDPOINT)),
     };
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {

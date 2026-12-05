@@ -19,6 +19,11 @@ use crate::{
 
 const API: &str = "https://api.deezer.com";
 
+/// Grands styles dont l'identifiant Wikidata est fixé (leur nom anglais
+/// Wikidata n'est pas celui de la liste : « hip-hop »…). Identifiants
+/// vérifiés (fiches MusicBrainz des genres).
+const STYLE_IDS: &[(&str, u32)] = &[("hip hop music", 11401), ("punk rock", 3071)];
+
 /// Grands styles (noms anglais Wikidata) ; leurs sous-genres comptent aussi.
 const STYLES: &[&str] = &[
     "rock music",
@@ -246,7 +251,15 @@ pub fn build(ctx: &mut Ctx) -> Res {
         ctx.db.mark(&format!("{key}:liste"))?;
     }
     // Les grands styles et leurs sous-genres.
-    let names = wd::by_english_name(STYLES, "")?;
+    let by_name: Vec<&str> = STYLES
+        .iter()
+        .copied()
+        .filter(|s| !STYLE_IDS.iter().any(|(n, _)| n == s))
+        .collect();
+    let mut names = wd::by_english_name(&by_name, "")?;
+    for (name, q) in STYLE_IDS {
+        names.insert((*name).to_owned(), *q);
+    }
     let mut styles = Vec::new();
     let mut style_names = Vec::new();
     for s in STYLES {

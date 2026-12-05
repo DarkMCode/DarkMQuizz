@@ -116,7 +116,7 @@ const SWEPT: &[&str] = &[
 ];
 
 /// Lot du repérage.
-const SWEEP_BATCH: usize = 5000;
+const SWEEP_BATCH: usize = 2000;
 
 /// Les classes de chaque thème, et ce qu'il faut pour les fiches.
 struct Classes {
