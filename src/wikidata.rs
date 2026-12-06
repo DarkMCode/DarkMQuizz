@@ -887,9 +887,7 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
 fn skipped_in_journal() -> Vec<u32> {
     let text = std::fs::read_to_string("journal/erreurs.log").unwrap_or_default();
     text.lines()
-        .filter(|l| {
-            l.contains("trop longue à lire") || l.contains("redemandée au lancement suivant")
-        })
+        .filter(|l| l.contains("trop longue à lire"))
         .filter_map(|l| {
             let start = l.find("fiche Q")? + "fiche Q".len();
             let digits: String = l[start..]
@@ -930,11 +928,7 @@ fn one_step(items: &[u32], property: &str) -> Result<HashMap<u32, Vec<u32>>, Str
                 stack.push(b);
             }
             None => {
-                let e = format!(
-                    "Wikidata : {property} de Q{} refusé ({})",
-                    part[0],
-                    wd::last_refusal()
-                );
+                let e = format!("Wikidata : {property} de Q{} trop long à lire", part[0]);
                 println!("  ERREUR : {e}");
                 crate::log(&e);
             }

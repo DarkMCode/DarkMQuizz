@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::http::{self, Body, Fail};
 
 /// Le nouveau service de recherche Wikidata (SPARQL standard).
-const ENDPOINT: &str = "https://query-next.wikidata.org/sparql";
+const ENDPOINT: &str = "https://query.wikidata.org/sparql";
 const ENTITY: &str = "http://www.wikidata.org/entity/Q";
 
 pub type Row = HashMap<String, String>;
@@ -26,21 +26,6 @@ PREFIX schema: <http://schema.org/>
 ";
 
 /// Résultat d'une demande : `None` si elle a pris trop de temps (à découper).
-/// Réponse exacte de Wikidata au dernier refus (pour les messages d'erreur).
-static LAST_REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-/// La réponse exacte de Wikidata au dernier refus.
-pub fn last_refusal() -> String {
-    LAST_REFUSAL.lock().map(|s| s.clone()).unwrap_or_default()
-}
-
-fn refused(reason: String) {
-    let short: String = reason.chars().take(300).collect();
-    if let Ok(mut last) = LAST_REFUSAL.lock() {
-        *last = short;
-    }
-}
-
 pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     let full = format!("{PREFIXES}{sparql}");
     let form = [("query", full.as_str()), ("format", "json")];
@@ -61,7 +46,6 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
                 || (code == 504 && msg.contains("backend_timeout"))
                 || too_long(&msg) =>
         {
-            refused(format!("erreur {code} : {msg}"));
             return Ok(None);
         }
         Err(f) => return Err(f.text(ENDPOINT)),
@@ -69,11 +53,7 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(j) => j,
         // Une réponse coupée (temps dépassé au milieu de l'envoi).
-        Err(e) => {
-            let start: String = String::from_utf8_lossy(&bytes).chars().take(150).collect();
-            refused(format!("réponse illisible ({e}) : {start}"));
-            return Ok(None);
-        }
+        Err(_) => return Ok(None),
     };
     let rows = json["results"]["bindings"]
         .as_array()
@@ -425,9 +405,8 @@ fn fetch_fields(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
             // pour ne pas bloquer toutes les autres.
             None => {
                 let e = format!(
-                    "Wikidata : fiche Q{} refusée ({}), redemandée au lancement suivant",
-                    part[0],
-                    last_refusal()
+                    "Wikidata : fiche Q{} trop longue à lire, redemandée au lancement suivant",
+                    part[0]
                 );
                 println!("  ERREUR : {e}");
                 crate::log(&e);
