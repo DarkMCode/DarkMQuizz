@@ -130,12 +130,10 @@ struct Classes {
     occupations: HashMap<u32, Vec<&'static str>>,
 }
 
-/// Classes déjà calculées ce mois-ci (`travail/classes.json`) : elles ne
-/// changent presque pas, elles ne sont donc recalculées qu'une fois par mois.
-/// Chaque famille est enregistrée dès qu'elle est calculée : un lancement
-/// interrompu ne refait pas les familles déjà faites.
+/// Classes déjà connues (`travail/classes.json`) : chaque famille est
+/// demandée à Wikidata une seule fois, enregistrée aussitôt, puis gardée.
+/// Seules les familles qui manquent sont demandées.
 struct ClassCache {
-    month: String,
     sets: HashMap<u32, Vec<u32>>,
     names: HashMap<String, u32>,
 }
@@ -146,10 +144,7 @@ impl ClassCache {
     }
 
     fn load() -> Self {
-        let (year, month, _, _) = crate::today();
-        let month = format!("{year}-{month:02}");
         let empty = ClassCache {
-            month: month.clone(),
             sets: HashMap::new(),
             names: HashMap::new(),
         };
@@ -159,9 +154,6 @@ impl ClassCache {
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
             return empty;
         };
-        if json["mois"].as_str() != Some(month.as_str()) {
-            return empty;
-        }
         let sets = json["familles"]
             .as_object()
             .map(|o| {
@@ -186,17 +178,17 @@ impl ClassCache {
                     .collect()
             })
             .unwrap_or_default();
-        ClassCache { month, sets, names }
+        ClassCache { sets, names }
     }
 
     fn save(&self) -> Result<(), String> {
-        let json = json!({ "mois": self.month, "familles": self.sets, "noms": self.names });
+        let json = json!({ "familles": self.sets, "noms": self.names });
         std::fs::create_dir_all("travail").map_err(|e| format!("travail : {e}"))?;
         std::fs::write(Self::path(), json.to_string())
             .map_err(|e| format!("{} : {e}", Self::path().display()))
     }
 
-    /// La classe et toutes ses sous-classes (calculées au plus une fois par mois).
+    /// La classe et toutes ses sous-classes (demandées une seule fois).
     fn closure(&mut self, root: u32) -> Result<HashSet<u32>, String> {
         if let Some(list) = self.sets.get(&root) {
             return Ok(list.iter().copied().collect());
@@ -207,7 +199,7 @@ impl ClassCache {
         Ok(set)
     }
 
-    /// Les types de monuments, par nom anglais (cherchés au plus une fois par mois).
+    /// Les types de monuments, par nom anglais (cherchés une seule fois).
     fn monument_names(&mut self) -> Result<HashMap<String, u32>, String> {
         if !MONUMENT_TYPES.iter().all(|n| self.names.contains_key(*n)) {
             self.names = wd::by_english_name(MONUMENT_TYPES, "?i wdt:P279 [] .")?;
@@ -220,9 +212,9 @@ impl ClassCache {
 fn classes() -> Result<Classes, String> {
     let mut cache = ClassCache::load();
     if cache.sets.is_empty() {
-        println!("Classes de chaque thème (une fois par mois)…");
+        println!("Classes de chaque thème (première fois)…");
     } else {
-        println!("Classes de chaque thème (reprises de ce mois-ci)…");
+        println!("Classes de chaque thème : déjà connues.");
     }
     let mut by_class: HashMap<u32, Vec<&'static str>> = HashMap::new();
     let mut add = |theme: &'static str, set: &HashSet<u32>| {
@@ -888,6 +880,15 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
 /// 2. Les fiches des candidats d'un thème.
 fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) -> Res {
     let total = ctx.db.count_candidates(theme, false)?;
+    let pending = ctx.db.count_candidates(theme, true)?;
+    if pending == 0 {
+        println!("Fiches : {theme} — déjà à jour ({total} fiches)");
+        return Ok(());
+    }
+    println!(
+        "Fiches : {theme} — {} / {total} déjà faites, {pending} à faire",
+        total - pending
+    );
     let fields = fields_of(theme);
     let size = batch_size(theme);
     let mut batches = 0u64;
@@ -1034,7 +1035,6 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let fixed: Vec<u32> = classes.monument_types.iter().map(|(t, _)| *t).collect();
     names.get(ctx, &fixed)?;
     for theme in SWEPT {
-        println!("Fiches : {theme}");
         details(ctx, theme, &detail, &mut names)?;
     }
     quotes(ctx, &detail)?;

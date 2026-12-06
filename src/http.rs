@@ -284,6 +284,10 @@ pub fn request(
                 }
                 let again = match &fail {
                     Fail::NotFound => false,
+                    // Calcul trop long pour le service (« backend_timeout ») :
+                    // la même demande échouerait pareil, elle n'est pas
+                    // refaite (celui qui demande la découpe).
+                    Fail::Status(504, msg) if msg.contains("backend_timeout") => false,
                     Fail::Status(code, _) => {
                         matches!(code, 408 | 429 | 502 | 503 | 504) || (*code >= 500 && retry_500)
                     }

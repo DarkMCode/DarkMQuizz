@@ -38,8 +38,14 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     ) {
         Ok(b) => b,
         // Calcul trop long (limite de temps par demande) : à découper.
-        // Demande trop grosse pour le service (413) : à découper aussi.
-        Err(Fail::Status(code, msg)) if code == 500 || code == 413 || too_long(&msg) => {
+        // Demande trop grosse pour le service (413) ou calcul abandonné par
+        // le service (504 « backend_timeout ») : à découper aussi.
+        Err(Fail::Status(code, msg))
+            if code == 500
+                || code == 413
+                || (code == 504 && msg.contains("backend_timeout"))
+                || too_long(&msg) =>
+        {
             return Ok(None);
         }
         Err(f) => return Err(f.text(ENDPOINT)),
