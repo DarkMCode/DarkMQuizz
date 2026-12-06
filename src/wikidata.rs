@@ -22,11 +22,11 @@ use std::{
 use serde_json::json;
 
 use crate::{
+    Ctx, Res, Stop,
     db::Item,
     geo::{commons, views_of},
     time_left, views,
     wd::{self, Field, Kind, Record},
-    Ctx, Res, Stop,
 };
 
 /// Domaines des célébrités (les mêmes que le jeu) : métiers racines Wikidata,
@@ -130,8 +130,100 @@ struct Classes {
     occupations: HashMap<u32, Vec<&'static str>>,
 }
 
+/// Classes déjà calculées ce mois-ci (`travail/classes.json`) : elles ne
+/// changent presque pas, elles ne sont donc recalculées qu'une fois par mois.
+/// Chaque famille est enregistrée dès qu'elle est calculée : un lancement
+/// interrompu ne refait pas les familles déjà faites.
+struct ClassCache {
+    month: String,
+    sets: HashMap<u32, Vec<u32>>,
+    names: HashMap<String, u32>,
+}
+
+impl ClassCache {
+    fn path() -> PathBuf {
+        PathBuf::from("travail").join("classes.json")
+    }
+
+    fn load() -> Self {
+        let (year, month, _, _) = crate::today();
+        let month = format!("{year}-{month:02}");
+        let empty = ClassCache {
+            month: month.clone(),
+            sets: HashMap::new(),
+            names: HashMap::new(),
+        };
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return empty;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return empty;
+        };
+        if json["mois"].as_str() != Some(month.as_str()) {
+            return empty;
+        }
+        let sets = json["familles"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| {
+                        let q = k.parse().ok()?;
+                        let list = v
+                            .as_array()?
+                            .iter()
+                            .filter_map(|c| c.as_u64().map(|c| c as u32))
+                            .collect();
+                        Some((q, list))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let names = json["noms"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u64()? as u32)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ClassCache { month, sets, names }
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let json = json!({ "mois": self.month, "familles": self.sets, "noms": self.names });
+        std::fs::create_dir_all("travail").map_err(|e| format!("travail : {e}"))?;
+        std::fs::write(Self::path(), json.to_string())
+            .map_err(|e| format!("{} : {e}", Self::path().display()))
+    }
+
+    /// La classe et toutes ses sous-classes (calculées au plus une fois par mois).
+    fn closure(&mut self, root: u32) -> Result<HashSet<u32>, String> {
+        if let Some(list) = self.sets.get(&root) {
+            return Ok(list.iter().copied().collect());
+        }
+        let set = wd::closure(root)?;
+        self.sets.insert(root, set.iter().copied().collect());
+        self.save()?;
+        Ok(set)
+    }
+
+    /// Les types de monuments, par nom anglais (cherchés au plus une fois par mois).
+    fn monument_names(&mut self) -> Result<HashMap<String, u32>, String> {
+        if !MONUMENT_TYPES.iter().all(|n| self.names.contains_key(*n)) {
+            self.names = wd::by_english_name(MONUMENT_TYPES, "?i wdt:P279 [] .")?;
+            self.save()?;
+        }
+        Ok(self.names.clone())
+    }
+}
+
 fn classes() -> Result<Classes, String> {
-    println!("Classes de chaque thème…");
+    let mut cache = ClassCache::load();
+    if cache.sets.is_empty() {
+        println!("Classes de chaque thème (une fois par mois)…");
+    } else {
+        println!("Classes de chaque thème (reprises de ce mois-ci)…");
+    }
     let mut by_class: HashMap<u32, Vec<&'static str>> = HashMap::new();
     let mut add = |theme: &'static str, set: &HashSet<u32>| {
         for c in set {
@@ -142,27 +234,27 @@ fn classes() -> Result<Classes, String> {
         }
     };
     add("celebrites", &HashSet::from([HUMAN]));
-    add("tableaux", &wd::closure(PAINTING)?);
-    add("chiens", &wd::closure(DOG_BREED)?);
-    let elements = wd::closure(ELEMENT)?;
+    add("tableaux", &cache.closure(PAINTING)?);
+    add("chiens", &cache.closure(DOG_BREED)?);
+    let elements = cache.closure(ELEMENT)?;
     add("elements", &elements);
-    add("langues", &wd::closure(LANGUAGE)?);
-    let brand_classes = wd::closure(BRAND)?;
+    add("langues", &cache.closure(LANGUAGE)?);
+    let brand_classes = cache.closure(BRAND)?;
     let mut brands = brand_classes.clone();
-    brands.extend(wd::closure(COMPANY)?);
+    brands.extend(cache.closure(COMPANY)?);
     add("marques", &brands);
-    let names = wd::by_english_name(MONUMENT_TYPES, "?i wdt:P279 [] .")?;
+    let names = cache.monument_names()?;
     let mut monument_types = Vec::new();
     for name in MONUMENT_TYPES {
         let q = names[*name];
-        let set = wd::closure(q)?;
+        let set = cache.closure(q)?;
         add("monuments", &set);
         monument_types.push((q, set));
     }
     let mut occupations: HashMap<u32, Vec<&'static str>> = HashMap::new();
     for (domain, roots) in DOMAINS {
         for root in *roots {
-            for o in wd::closure(*root)? {
+            for o in cache.closure(*root)? {
                 let list = occupations.entry(o).or_default();
                 if !list.contains(domain) {
                     list.push(domain);

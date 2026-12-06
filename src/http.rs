@@ -81,15 +81,34 @@ fn base_interval(host: &str) -> Duration {
 }
 
 /// Plus grand écart possible entre deux demandes à un même site.
-const MAX_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Écart actuel par site : la plupart des sites (Wikimedia…) ne publient pas
-/// leur limite exacte. L'écart double à chaque refus « trop de demandes »
-/// (429), puis redescend doucement à chaque réponse, sans passer sous
-/// l'écart de départ : l'outil trouve seul le rythme juste sous la limite.
+/// Rythmes appris, gardés d'un lancement à l'autre avec le travail.
+fn rhythms_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("travail").join("rythmes.json")
+}
+
+/// Écart actuel par site. La plupart des sites (Wikimedia…) ne publient pas
+/// leur limite exacte : à chaque refus « trop de demandes » (429), l'écart
+/// est allongé de moitié, enregistré, et n'est **jamais** raccourci ensuite.
+/// L'outil garde ainsi pour toujours le rythme qui passe sans refus, y
+/// compris aux lancements suivants.
 fn intervals() -> &'static Mutex<HashMap<String, Duration>> {
     static INTERVALS: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
-    INTERVALS.get_or_init(Default::default)
+    INTERVALS.get_or_init(|| {
+        let learned = std::fs::read_to_string(rhythms_path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|j| {
+                j.as_object().map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), Duration::from_millis(v.as_u64()?))))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        Mutex::new(learned)
+    })
 }
 
 fn interval(host: &str) -> Duration {
@@ -97,36 +116,34 @@ fn interval(host: &str) -> Duration {
     map.get(host)
         .copied()
         .unwrap_or_else(|| base_interval(host))
+        .max(base_interval(host))
 }
 
-/// Refus « trop de demandes » : écart doublé (au plus `MAX_INTERVAL`).
+/// Refus « trop de demandes » : écart allongé de moitié (au plus
+/// `MAX_INTERVAL`) et enregistré.
 fn slow_down(host: &str) {
     let mut map = intervals().lock().unwrap_or_else(|e| e.into_inner());
     let current = map
         .get(host)
         .copied()
-        .unwrap_or_else(|| base_interval(host));
-    let slower = (current * 2).min(MAX_INTERVAL);
-    if slower != current {
-        println!(
-            "  [{host}] trop de demandes : rythme ralenti à une demande toutes les {:.1} s",
-            slower.as_secs_f64()
-        );
+        .unwrap_or_else(|| base_interval(host))
+        .max(base_interval(host));
+    let slower = current.mul_f64(1.5).min(MAX_INTERVAL);
+    if slower == current {
+        return;
     }
+    println!(
+        "  [{host}] trop de demandes : rythme ralenti pour de bon à une demande toutes les {:.2} s",
+        slower.as_secs_f64()
+    );
     map.insert(host.to_owned(), slower);
-}
-
-/// Réponse reçue : écart réduit de 2 % (jamais sous l'écart de départ).
-fn speed_up(host: &str) {
-    let mut map = intervals().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(current) = map.get(host).copied() {
-        let base = base_interval(host);
-        let faster = current.mul_f64(0.98).max(base);
-        if faster == base {
-            map.remove(host);
-        } else {
-            map.insert(host.to_owned(), faster);
-        }
+    let json: serde_json::Map<String, serde_json::Value> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::json!(v.as_millis() as u64)))
+        .collect();
+    let _ = std::fs::create_dir_all("travail");
+    if let Err(e) = std::fs::write(rhythms_path(), serde_json::Value::Object(json).to_string()) {
+        println!("  ERREUR : rythme de {host} non enregistré ({e})");
     }
 }
 
@@ -260,10 +277,7 @@ pub fn request(
             wikidata_record(start.elapsed());
         }
         match outcome {
-            Ok(buf) => {
-                speed_up(&site);
-                return Ok(buf);
-            }
+            Ok(buf) => return Ok(buf),
             Err((retry_after, fail)) => {
                 if matches!(fail, Fail::Status(429, _)) {
                     slow_down(&site);
