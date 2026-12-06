@@ -10,8 +10,9 @@
 //! - Respecte les limites et les temps d'attente de chaque site ; s'arrête
 //!   avant la limite de temps de GitHub et reprend au lancement suivant ;
 //!   affiche son avancement ; note chaque erreur dans `journal/erreurs.log`.
-//! - Une fois la base complète : `sortie/notoriete.db` (base entière) et, aux
-//!   lancements suivants, `sortie/ajouts-….json` (seulement ce qui a changé).
+//! - À chaque lancement : `sortie/notoriete.db` (la base, même pas encore
+//!   complète) et, une fois complète, `sortie/ajouts-….json` (seulement ce
+//!   qui a changé).
 
 mod aop;
 mod db;
@@ -306,7 +307,12 @@ fn run() -> Result<bool, String> {
             println!("\nAucun changement depuis la dernière publication.");
         }
     } else {
-        println!("\nBase pas encore complète : le lancement suivant reprendra la suite.");
+        // Pas encore complète : publiée quand même, avec tout ce qui est déjà
+        // fait, pour que le jeu s'en serve sans attendre la fin.
+        ctx.db.export(&out.join("notoriete.db"))?;
+        println!(
+            "\nBase pas encore complète : publiée avec ce qui est déjà fait ; le lancement suivant reprendra la suite."
+        );
     }
     Ok(all_done)
 }
