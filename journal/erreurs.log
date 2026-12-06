@@ -93,3 +93,10 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 2026-12-06T17:18 UTC  Wikidata : P279 de Q2778190 trop long à lire
 2026-12-06T19:35 UTC  Thèmes Wikidata (célébrités, monuments…) : Wikidata : demande trop longue (auteurs Wikiquote)
 2026-12-06T19:49 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
+2026-12-06T23:45 UTC  Musique (Deezer) : query.wikidata.org : erreur 502 <html>
+<head><title>502 Bad Gateway</title></head>
+<body>
+<center><h1>502 Bad Gateway</h1></center>
+<hr><center>nginx/1.22.1</center>
+</body>
+</html> (noms anglais)
