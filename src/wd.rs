@@ -343,6 +343,32 @@ impl Record {
 /// Lit les champs d'une liste d'éléments, par lots (coupés en deux s'ils
 /// prennent trop de temps).
 pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
+    // Un champ par demande : plusieurs champs à valeurs multiples dans une
+    // même demande se multiplient entre eux (30 noms × 15 familles × 3
+    // continents = 1 350 lignes pour une seule fiche) et dépassent le temps
+    // permis par Wikidata. Séparés, chacun reste petit.
+    let mut merged: HashMap<u32, Record> = HashMap::new();
+    let mut order: Vec<u32> = Vec::new();
+    for field in fields {
+        for r in fetch_fields(qids, std::slice::from_ref(field))? {
+            match merged.get_mut(&r.qid) {
+                Some(known) => known.fields.extend(r.fields),
+                None => {
+                    order.push(r.qid);
+                    merged.insert(r.qid, r);
+                }
+            }
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|q| merged.remove(&q))
+        .collect())
+}
+
+/// Les champs donnés, pour ces fiches, en une demande (coupée en deux tant
+/// que Wikidata ne peut pas la lire d'un coup).
+fn fetch_fields(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
     let mut out = Vec::with_capacity(qids.len());
     let mut stack: Vec<&[u32]> = vec![qids];
     while let Some(part) = stack.pop() {
@@ -361,12 +387,24 @@ pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
                 }
             }
             None if part.len() > 1 => {
+                println!(
+                    "  [Wikidata] {} fiches trop longues à lire d'un coup : coupées en deux",
+                    part.len()
+                );
                 let (a, b) = part.split_at(part.len() / 2);
                 stack.push(a);
                 stack.push(b);
             }
+            // Une seule fiche que Wikidata n'arrive jamais à lire : elle est
+            // signalée (journal et journal des erreurs) et laissée de côté,
+            // pour ne pas bloquer toutes les autres.
             None => {
-                return Err(format!("Wikidata : fiche Q{} trop longue à lire", part[0]));
+                let e = format!(
+                    "Wikidata : fiche Q{} trop longue à lire, laissée de côté",
+                    part[0]
+                );
+                println!("  ERREUR : {e}");
+                crate::log(&e);
             }
         }
     }
