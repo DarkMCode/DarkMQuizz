@@ -283,11 +283,15 @@ pub fn build(ctx: &mut Ctx) -> Res {
     for (name, q) in STYLE_IDS {
         names.insert((*name).to_owned(), *q);
     }
+    // Sous-genres de chaque style : gardés avec les classes des thèmes
+    // (`travail/classes.json`), demandés à Wikidata une seule fois.
+    println!("Styles et sous-genres…");
+    let mut cache = crate::wikidata::ClassCache::load();
     let mut styles = Vec::new();
     let mut style_names = Vec::new();
     for s in STYLES {
         let q = names[*s];
-        styles.push((q, wd::closure(q)?));
+        styles.push((q, cache.closure(q)?));
         style_names.push(q);
     }
     let labels = wd::labels(&style_names)?;

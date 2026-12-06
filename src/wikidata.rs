@@ -133,7 +133,7 @@ struct Classes {
 /// Classes déjà connues (`travail/classes.json`) : chaque famille est
 /// demandée à Wikidata une seule fois, enregistrée aussitôt, puis gardée.
 /// Seules les familles qui manquent sont demandées.
-struct ClassCache {
+pub struct ClassCache {
     sets: HashMap<u32, Vec<u32>>,
     names: HashMap<String, u32>,
 }
@@ -143,7 +143,7 @@ impl ClassCache {
         PathBuf::from("travail").join("classes.json")
     }
 
-    fn load() -> Self {
+    pub fn load() -> Self {
         let empty = ClassCache {
             sets: HashMap::new(),
             names: HashMap::new(),
@@ -189,7 +189,7 @@ impl ClassCache {
     }
 
     /// La classe et toutes ses sous-classes (demandées une seule fois).
-    fn closure(&mut self, root: u32) -> Result<HashSet<u32>, String> {
+    pub fn closure(&mut self, root: u32) -> Result<HashSet<u32>, String> {
         if let Some(list) = self.sets.get(&root) {
             return Ok(list.iter().copied().collect());
         }
