@@ -466,9 +466,7 @@ fn person_fields(aliases: bool) -> Vec<Field> {
 fn batch_size(theme: &str) -> usize {
     match theme {
         "celebrites" => 400,
-        // Une langue par demande : ses familles, noms et continents se
-        // multiplient entre eux, à plusieurs Wikidata dépasse son temps.
-        "langues" => 1,
+        "langues" => 50,
         _ => 200,
     }
 }
@@ -612,14 +610,18 @@ fn fields_of(theme: &str) -> Vec<Field> {
             },
             Field {
                 name: "anc",
-                // Six étages au plus : remonter tout l'arbre sans limite
-                // dépasse le temps permis par Wikidata.
-                path: "wdt:P279/wdt:P279?/wdt:P279?/wdt:P279?/wdt:P279?/wdt:P279?",
+                // Familles directes seulement : les chemins (« wdt:P279+ »…)
+                // sont calculés par Wikidata sur toute la base avant d'être
+                // appliqués à la fiche, et dépassent son temps même pour une
+                // seule langue. L'outil remonte lui-même l'arbre (`climb`).
+                path: "wdt:P279",
                 kind: Kind::All,
             },
             Field {
                 name: "cont",
-                path: "wdt:P2341/wdt:P30",
+                // Lieux d'origine ; leurs continents sont cherchés ensuite
+                // (même raison que pour les familles).
+                path: "wdt:P2341",
                 kind: Kind::All,
             },
         ],
@@ -881,8 +883,80 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
     (items, refs)
 }
 
+/// Une propriété, un seul pas, pour des éléments donnés : élément → valeurs.
+fn one_step(items: &[u32], property: &str) -> Result<HashMap<u32, Vec<u32>>, String> {
+    let mut out: HashMap<u32, Vec<u32>> = items.iter().map(|q| (*q, Vec::new())).collect();
+    for chunk in items.chunks(200) {
+        let values: Vec<String> = chunk.iter().map(|q| format!("wd:Q{q}")).collect();
+        let sparql = format!(
+            "SELECT ?c ?p WHERE {{ VALUES ?c {{ {} }} ?c wdt:{property} ?p }}",
+            values.join(" ")
+        );
+        for r in wd::query_all(&sparql, property)? {
+            if let (Some(c), Some(p)) = (
+                r.get("c").and_then(|v| wd::qid(v)),
+                r.get("p").and_then(|v| wd::qid(v)),
+            ) {
+                out.entry(c).or_default().push(p);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Langues : remplace les familles directes par toutes les familles
+/// au-dessus (8 étages au plus), et les lieux d'origine par leurs
+/// continents. Chaque famille n'est demandée qu'une fois (`parents`).
+fn climb(records: &mut [wd::Record], parents: &mut HashMap<u32, Vec<u32>>) -> Result<(), String> {
+    const LEVELS: usize = 8;
+    let entity = |q: &u32| format!("http://www.wikidata.org/entity/Q{q}");
+    // Continents de tous les lieux d'origine du lot, en une fois.
+    let places: Vec<u32> = records
+        .iter()
+        .flat_map(|r| r.qids("cont"))
+        .collect::<HashSet<u32>>()
+        .into_iter()
+        .collect();
+    let continents_of = one_step(&places, "P30")?;
+    for r in records.iter_mut() {
+        let mut all: HashSet<u32> = HashSet::new();
+        let mut level: Vec<u32> = r.qids("anc");
+        for _ in 0..LEVELS {
+            let fresh: Vec<u32> = level.iter().copied().filter(|q| all.insert(*q)).collect();
+            if fresh.is_empty() {
+                break;
+            }
+            let unknown: Vec<u32> = fresh
+                .iter()
+                .copied()
+                .filter(|q| !parents.contains_key(q))
+                .collect();
+            if !unknown.is_empty() {
+                parents.extend(one_step(&unknown, "P279")?);
+            }
+            level = fresh
+                .iter()
+                .flat_map(|q| parents.get(q).cloned().unwrap_or_default())
+                .collect();
+        }
+        let anc: Vec<String> = all.iter().map(entity).collect();
+        r.fields.insert("anc".to_owned(), anc.join("|"));
+        let continents: HashSet<u32> = r
+            .qids("cont")
+            .iter()
+            .flat_map(|p| continents_of.get(p).cloned().unwrap_or_default())
+            .collect();
+        let cont: Vec<String> = continents.iter().map(entity).collect();
+        r.fields.insert("cont".to_owned(), cont.join("|"));
+    }
+    Ok(())
+}
+
 /// 2. Les fiches des candidats d'un thème.
 fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) -> Res {
+    // Rien n'est laissé : les fiches que Wikidata n'a pas pu envoyer au
+    // lancement précédent sont redemandées.
+    ctx.db.retry_candidates(theme)?;
     let total = ctx.db.count_candidates(theme, false)?;
     let pending = ctx.db.count_candidates(theme, true)?;
     if pending == 0 {
@@ -896,13 +970,18 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
     let fields = fields_of(theme);
     let size = batch_size(theme);
     let mut batches = 0u64;
+    // Langues : familles au-dessus de chaque famille déjà demandées.
+    let mut parents: HashMap<u32, Vec<u32>> = HashMap::new();
     loop {
         time_left()?;
         let batch = ctx.db.pending_candidates(theme, size)?;
         if batch.is_empty() {
             break;
         }
-        let records = wd::fetch(&batch, &fields)?;
+        let mut records = wd::fetch(&batch, &fields)?;
+        if theme == "langues" {
+            climb(&mut records, &mut parents)?;
+        }
         // D'abord les noms des critères (pour les données des fiches).
         let mut refs = Vec::new();
         for r in &records {
@@ -920,6 +999,15 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
         }
         names.get(ctx, &refs)?;
         ctx.db.save_candidates(theme, &batch, &items)?;
+        // Fiches que Wikidata n'a pas pu envoyer : à refaire au lancement
+        // suivant (jamais comptées comme faites).
+        let read: HashSet<u32> = records.iter().map(|r| r.qid).collect();
+        let missing: Vec<u32> = batch
+            .iter()
+            .copied()
+            .filter(|q| !read.contains(q))
+            .collect();
+        ctx.db.skip_candidates(theme, &missing)?;
         batches += 1;
         // Une ligne toutes les 2 000 fiches environ.
         if batches % (2000 / size as u64).max(1) == 1 {

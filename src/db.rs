@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub struct Db {
     conn: Connection,
@@ -375,6 +375,31 @@ impl Db {
         self.conn
             .query_row(sql, [theme], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as u64)
+            .map_err(err)
+    }
+
+    /// Fiches que Wikidata n'a pas pu envoyer : marquées « à refaire » (2),
+    /// hors de la liste du lancement en cours.
+    pub fn skip_candidates(&mut self, theme: &str, qids: &[u32]) -> Result<(), String> {
+        for q in qids {
+            self.conn
+                .execute(
+                    "UPDATE candidats SET fait = 2 WHERE theme = ?1 AND qid = ?2",
+                    params![theme, i64::from(*q)],
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Au début d'un lancement : les fiches « à refaire » redeviennent à faire.
+    pub fn retry_candidates(&mut self, theme: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE candidats SET fait = 0 WHERE theme = ?1 AND fait = 2",
+                [theme],
+            )
+            .map(|_| ())
             .map_err(err)
     }
 

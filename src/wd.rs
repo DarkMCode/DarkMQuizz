@@ -405,7 +405,7 @@ fn fetch_fields(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
             // pour ne pas bloquer toutes les autres.
             None => {
                 let e = format!(
-                    "Wikidata : fiche Q{} trop longue à lire, laissée de côté",
+                    "Wikidata : fiche Q{} trop longue à lire, redemandée au lancement suivant",
                     part[0]
                 );
                 println!("  ERREUR : {e}");
