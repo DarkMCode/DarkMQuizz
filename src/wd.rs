@@ -347,6 +347,11 @@ pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
     // même demande se multiplient entre eux (30 noms × 15 familles × 3
     // continents = 1 350 lignes pour une seule fiche) et dépassent le temps
     // permis par Wikidata. Séparés, chacun reste petit.
+    // Une seule fiche : toutes ses informations en une demande (elle reste
+    // petite).
+    if qids.len() == 1 {
+        return fetch_fields(qids, fields);
+    }
     let mut merged: HashMap<u32, Record> = HashMap::new();
     let mut order: Vec<u32> = Vec::new();
     for field in fields {

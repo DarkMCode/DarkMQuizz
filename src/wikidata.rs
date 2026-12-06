@@ -466,7 +466,9 @@ fn person_fields(aliases: bool) -> Vec<Field> {
 fn batch_size(theme: &str) -> usize {
     match theme {
         "celebrites" => 400,
-        "langues" => 100,
+        // Une langue par demande : ses familles, noms et continents se
+        // multiplient entre eux, à plusieurs Wikidata dépasse son temps.
+        "langues" => 1,
         _ => 200,
     }
 }
@@ -610,7 +612,9 @@ fn fields_of(theme: &str) -> Vec<Field> {
             },
             Field {
                 name: "anc",
-                path: "wdt:P279+",
+                // Six étages au plus : remonter tout l'arbre sans limite
+                // dépasse le temps permis par Wikidata.
+                path: "wdt:P279/wdt:P279?/wdt:P279?/wdt:P279?/wdt:P279?/wdt:P279?",
                 kind: Kind::All,
             },
             Field {
@@ -917,7 +921,8 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
         names.get(ctx, &refs)?;
         ctx.db.save_candidates(theme, &batch, &items)?;
         batches += 1;
-        if batches % 10 == 1 {
+        // Une ligne toutes les 2 000 fiches environ.
+        if batches % (2000 / size as u64).max(1) == 1 {
             let pending = ctx.db.count_candidates(theme, true)?;
             println!(
                 "  {theme} : {} / {total} fiches lues",
