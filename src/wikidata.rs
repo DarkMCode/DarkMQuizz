@@ -900,20 +900,37 @@ fn skipped_in_journal() -> Vec<u32> {
 }
 
 /// Une propriété, un seul pas, pour des éléments donnés : élément → valeurs.
+/// Une demande refusée comme trop longue est coupée en deux ; un seul
+/// élément refusé est signalé et compté sans valeur, sans arrêter le thème.
 fn one_step(items: &[u32], property: &str) -> Result<HashMap<u32, Vec<u32>>, String> {
     let mut out: HashMap<u32, Vec<u32>> = items.iter().map(|q| (*q, Vec::new())).collect();
-    for chunk in items.chunks(200) {
-        let values: Vec<String> = chunk.iter().map(|q| format!("wd:Q{q}")).collect();
+    let mut stack: Vec<&[u32]> = items.chunks(200).collect();
+    while let Some(part) = stack.pop() {
+        let values: Vec<String> = part.iter().map(|q| format!("wd:Q{q}")).collect();
         let sparql = format!(
             "SELECT ?c ?p WHERE {{ VALUES ?c {{ {} }} ?c wdt:{property} ?p }}",
             values.join(" ")
         );
-        for r in wd::query_all(&sparql, property)? {
-            if let (Some(c), Some(p)) = (
-                r.get("c").and_then(|v| wd::qid(v)),
-                r.get("p").and_then(|v| wd::qid(v)),
-            ) {
-                out.entry(c).or_default().push(p);
+        match wd::query(&sparql)? {
+            Some(rows) => {
+                for r in rows {
+                    if let (Some(c), Some(p)) = (
+                        r.get("c").and_then(|v| wd::qid(v)),
+                        r.get("p").and_then(|v| wd::qid(v)),
+                    ) {
+                        out.entry(c).or_default().push(p);
+                    }
+                }
+            }
+            None if part.len() > 1 => {
+                let (a, b) = part.split_at(part.len() / 2);
+                stack.push(a);
+                stack.push(b);
+            }
+            None => {
+                let e = format!("Wikidata : {property} de Q{} trop long à lire", part[0]);
+                println!("  ERREUR : {e}");
+                crate::log(&e);
             }
         }
     }
