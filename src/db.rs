@@ -392,6 +392,19 @@ impl Db {
         Ok(())
     }
 
+    /// Ces fiches redeviennent à faire (si elles sont dans ce thème).
+    pub fn retry_qids(&mut self, theme: &str, qids: &[u32]) -> Result<(), String> {
+        for q in qids {
+            self.conn
+                .execute(
+                    "UPDATE candidats SET fait = 0 WHERE theme = ?1 AND qid = ?2",
+                    params![theme, i64::from(*q)],
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     /// Au début d'un lancement : les fiches « à refaire » redeviennent à faire.
     pub fn retry_candidates(&mut self, theme: &str) -> Result<(), String> {
         self.conn
