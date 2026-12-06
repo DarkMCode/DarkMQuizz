@@ -883,6 +883,22 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
     (items, refs)
 }
 
+/// Fiches notées « trop longue à lire » dans le journal des erreurs.
+fn skipped_in_journal() -> Vec<u32> {
+    let text = std::fs::read_to_string("journal/erreurs.log").unwrap_or_default();
+    text.lines()
+        .filter(|l| l.contains("trop longue à lire"))
+        .filter_map(|l| {
+            let start = l.find("fiche Q")? + "fiche Q".len();
+            let digits: String = l[start..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
 /// Une propriété, un seul pas, pour des éléments donnés : élément → valeurs.
 fn one_step(items: &[u32], property: &str) -> Result<HashMap<u32, Vec<u32>>, String> {
     let mut out: HashMap<u32, Vec<u32>> = items.iter().map(|q| (*q, Vec::new())).collect();
@@ -957,6 +973,9 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
     // Rien n'est laissé : les fiches que Wikidata n'a pas pu envoyer au
     // lancement précédent sont redemandées.
     ctx.db.retry_candidates(theme)?;
+    // Et celles que les anciennes versions avaient laissées de côté (notées
+    // dans le journal des erreurs).
+    ctx.db.retry_qids(theme, &skipped_in_journal())?;
     let total = ctx.db.count_candidates(theme, false)?;
     let pending = ctx.db.count_candidates(theme, true)?;
     if pending == 0 {
