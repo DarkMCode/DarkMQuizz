@@ -112,3 +112,11 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 2026-12-09T11:36 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
 2026-12-09T17:35 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
 2026-12-09T23:35 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
+2026-12-10T05:39 UTC  vérification Animaux (iNaturalist) : api.inaturalist.org : erreur 503 <?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"
+  "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+  <head>
+    <title>iNaturalist is Catching Some Zs</title>
+    <style type="text
+2026-12-10T05:40 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
