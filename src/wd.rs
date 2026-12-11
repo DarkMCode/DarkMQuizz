@@ -23,6 +23,7 @@ PREFIX wikibase: <http://wikiba.se/ontology#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 PREFIX schema: <http://schema.org/>
+PREFIX hint: <http://www.bigdata.com/queryHints#>
 ";
 
 /// Résultat d'une demande : `None` si elle a pris trop de temps (à découper).
@@ -187,8 +188,13 @@ pub fn by_english_name(names: &[&str], extra: &str) -> Result<HashMap<String, u3
     for (name, literal) in names.iter().zip(&list) {
         rows.extend(query_all(
             &format!(
-                "SELECT ?n ?i ?s ?k WHERE {{ VALUES ?n {{ {literal} }} \
-                 {{ ?i rdfs:label ?n . BIND(1 AS ?k) }} UNION {{ ?i skos:altLabel ?n . BIND(0 AS ?k) }} \
+                // Ordre imposé (« optimizer None ») : chercher d'abord le nom
+                // dans l'index, puis lire le nombre de sites de ces seuls
+                // éléments. Sans ça, le serveur parcourt d'abord les sites de
+                // tous les éléments de Wikidata et dépasse son temps.
+                "SELECT ?n ?i ?s ?k WHERE {{ hint:Query hint:optimizer \"None\" . \
+                 BIND({literal} AS ?n) \
+                 {{ ?i rdfs:label {literal} . BIND(1 AS ?k) }} UNION {{ ?i skos:altLabel {literal} . BIND(0 AS ?k) }} \
                  {extra} ?i wikibase:sitelinks ?s . }}"
             ),
             &format!("nom anglais « {name} »"),
