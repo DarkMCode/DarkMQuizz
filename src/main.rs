@@ -308,11 +308,22 @@ fn run() -> Result<bool, String> {
         }
     } else {
         // Pas encore complète : publiée quand même, avec tout ce qui est déjà
-        // fait, pour que le jeu s'en serve sans attendre la fin.
-        ctx.db.export(&out.join("notoriete.db"))?;
-        println!(
-            "\nBase pas encore complète : publiée avec ce qui est déjà fait ; le lancement suivant reprendra la suite."
-        );
+        // fait, pour que le jeu s'en serve sans attendre la fin ; seulement si
+        // quelque chose a changé depuis la dernière publication.
+        let since = ctx.db.meta("export")?.unwrap_or_default();
+        let (count, _) = ctx.db.changes_since(&since)?;
+        if count > 0 {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            ctx.db.set_meta("export", &stamp)?;
+            ctx.db.export(&out.join("notoriete.db"))?;
+            println!(
+                "\nBase pas encore complète : {count} entrées nouvelles ou modifiées, publiée ; le lancement suivant reprendra la suite."
+            );
+        } else {
+            println!(
+                "\nBase pas encore complète, aucun changement depuis la dernière publication : rien à publier."
+            );
+        }
     }
     Ok(all_done)
 }
