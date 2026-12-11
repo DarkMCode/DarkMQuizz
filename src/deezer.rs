@@ -22,7 +22,31 @@ const API: &str = "https://api.deezer.com";
 /// Grands styles dont l'identifiant Wikidata est fixé (leur nom anglais
 /// Wikidata n'est pas celui de la liste : « hip-hop »…). Identifiants
 /// vérifiés (fiches MusicBrainz des genres).
-const STYLE_IDS: &[(&str, u32)] = &[("hip hop music", 11401), ("punk rock", 3071)];
+// Numéros Wikidata de tous les styles, fixés : les chercher par leur nom
+// anglais à chaque lancement bloquait la musique (demandes trop longues pour
+// le serveur). Ceux de la base publiée ont été vérifiés.
+const STYLE_IDS: &[(&str, u32)] = &[
+    ("rock music", 11399),
+    ("pop music", 37073),
+    ("hip hop music", 11401),
+    ("electronic music", 9778),
+    ("jazz", 8341),
+    ("classical music", 9730),
+    ("heavy metal", 38848),
+    ("reggae", 9794),
+    ("soul music", 131272),
+    ("country music", 83440),
+    ("blues", 9759),
+    ("punk rock", 3071),
+    ("folk music", 43343),
+    ("rhythm and blues", 45981),
+    ("funk", 164444),
+    ("disco", 58339),
+    ("chanson", 1062400),
+    ("world music", 205049),
+    ("Latin music", 18345375),
+    ("gospel music", 180268),
+];
 
 /// Grands styles (noms anglais Wikidata) ; leurs sous-genres comptent aussi.
 const STYLES: &[&str] = &[
@@ -279,7 +303,11 @@ pub fn build(ctx: &mut Ctx) -> Res {
         .copied()
         .filter(|s| !STYLE_IDS.iter().any(|(n, _)| n == s))
         .collect();
-    let mut names = wd::by_english_name(&by_name, "")?;
+    let mut names = if by_name.is_empty() {
+        HashMap::new()
+    } else {
+        wd::by_english_name(&by_name, "")?
+    };
     for (name, q) in STYLE_IDS {
         names.insert((*name).to_owned(), *q);
     }
