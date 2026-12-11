@@ -181,15 +181,19 @@ pub fn by_english_name(names: &[&str], extra: &str) -> Result<HashMap<String, u3
         .iter()
         .map(|n| format!("\"{}\"@en", n.replace('"', "\\\"")))
         .collect();
-    let rows = query_all(
-        &format!(
-            "SELECT ?n ?i ?s ?k WHERE {{ VALUES ?n {{ {} }} \
-             {{ ?i rdfs:label ?n . BIND(1 AS ?k) }} UNION {{ ?i skos:altLabel ?n . BIND(0 AS ?k) }} \
-             {extra} ?i wikibase:sitelinks ?s . }}",
-            list.join(" ")
-        ),
-        "noms anglais",
-    )?;
+    // Un nom par demande : plusieurs noms ensemble dépassent le temps permis
+    // par le serveur de Wikidata, un seul nom est immédiat.
+    let mut rows = Vec::new();
+    for (name, literal) in names.iter().zip(&list) {
+        rows.extend(query_all(
+            &format!(
+                "SELECT ?n ?i ?s ?k WHERE {{ VALUES ?n {{ {literal} }} \
+                 {{ ?i rdfs:label ?n . BIND(1 AS ?k) }} UNION {{ ?i skos:altLabel ?n . BIND(0 AS ?k) }} \
+                 {extra} ?i wikibase:sitelinks ?s . }}"
+            ),
+            &format!("nom anglais « {name} »"),
+        )?);
+    }
     // Nom principal d'abord, sinon un autre nom ; puis le plus présent.
     let mut best: HashMap<String, (u32, (u8, u64))> = HashMap::new();
     for r in &rows {
