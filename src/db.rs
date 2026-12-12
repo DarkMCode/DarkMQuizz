@@ -208,7 +208,7 @@ impl Db {
                     let mut stmt = self
                         .conn
                         .prepare(
-                            "SELECT n, sql FROM rejeu.changes WHERE n > ?1 ORDER BY n LIMIT 10000",
+                            "SELECT n, sql FROM rejeu.avancement_changes WHERE n > ?1 ORDER BY n LIMIT 10000",
                         )
                         .map_err(err)?;
                     let rows = stmt
@@ -241,10 +241,12 @@ impl Db {
     }
 
     /// Note chaque changement de la base pendant ce lancement dans `file`
-    /// (table `changes` : instructions SQL qui le refont), pour qu'un
+    /// (table `avancement_changes` : instructions SQL qui le refont), pour qu'un
     /// lancement annulé ne perde rien : le fichier de lancement en envoie une
     /// copie sur GitHub toutes les 10 minutes. Déclencheurs temporaires : la
-    /// base elle-même n'est pas modifiée.
+    /// base elle-même n'est pas modifiée. Dans un déclencheur, SQLite refuse
+    /// un nom de table précédé de sa base : la table a donc un nom unique
+    /// (`avancement_changes`), trouvé sans préfixe dans la base attachée.
     pub fn record_progress(&mut self, file: &Path) -> Result<(), String> {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
@@ -259,7 +261,7 @@ impl Db {
             .execute_batch(
                 "PRAGMA busy_timeout = 30000;
                  PRAGMA avancement.journal_mode = WAL;
-                 CREATE TABLE avancement.changes (n INTEGER PRIMARY KEY, sql TEXT NOT NULL);",
+                 CREATE TABLE avancement.avancement_changes (n INTEGER PRIMARY KEY, sql TEXT NOT NULL);",
             )
             .map_err(err)?;
         let tables: Vec<String> = {
@@ -299,14 +301,14 @@ impl Db {
             self.conn
                 .execute_batch(&format!(
                     "CREATE TEMP TRIGGER avancement_{table}_ajout AFTER INSERT ON main.\"{table}\"
-                     BEGIN INSERT INTO avancement.changes (sql) VALUES ({insert}); END;
+                     BEGIN INSERT INTO avancement_changes (sql) VALUES ({insert}); END;
                      CREATE TEMP TRIGGER avancement_{table}_modif AFTER UPDATE ON main.\"{table}\"
                      BEGIN
-                         INSERT INTO avancement.changes (sql) VALUES ({delete});
-                         INSERT INTO avancement.changes (sql) VALUES ({insert});
+                         INSERT INTO avancement_changes (sql) VALUES ({delete});
+                         INSERT INTO avancement_changes (sql) VALUES ({insert});
                      END;
                      CREATE TEMP TRIGGER avancement_{table}_suppr AFTER DELETE ON main.\"{table}\"
-                     BEGIN INSERT INTO avancement.changes (sql) VALUES ({delete}); END;"
+                     BEGIN INSERT INTO avancement_changes (sql) VALUES ({delete}); END;"
                 ))
                 .map_err(err)?;
         }
