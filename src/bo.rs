@@ -4,17 +4,19 @@
 //!
 //! Une seule méthode, Deezer, pour toutes les BO. Un album n'est retenu que
 //! si toutes ces règles sont vraies :
-//! 1. il est classé dans le genre « Films/Jeux vidéo » de Deezer ;
-//! 2. son titre, sans les mentions habituelles (« Original Motion Picture
-//!    Soundtrack », « Bande originale du film »…), est exactement le titre
-//!    original de l'œuvre ;
+//! 1. il est classé dans le genre « Films/Jeux vidéo » de Deezer, ou son
+//!    titre se déclare lui-même BO (« Original Motion Picture Soundtrack »,
+//!    « Bande originale du film »…) : Deezer range des BO en Pop, Rock… ;
+//! 2. son titre, sans les mentions habituelles (BO, éditions), est exactement
+//!    le titre original de l'œuvre ;
 //! 3. il n'est pas sorti avant l'œuvre (à un an près) ; si plusieurs œuvres de
 //!    la base ont ce titre (remakes…), il est sorti la même année qu'elle, à
 //!    un an près (les BO sont souvent rééditées : date de Deezer plus tardive) ;
-//! 4. il a au moins un extrait ;
-//! Plusieurs albums retenus (musique du compositeur, album des chansons,
-//! éditions…) : ce sont tous des BO de l'œuvre ; celui sorti l'année la plus
-//! proche de l'œuvre est gardé (le plus ancien à égalité).
+//! 4. il a au moins un extrait.
+//! Les candidats sont vérifiés du plus probable au moins probable (genre
+//! Films et mention de BO d'abord) ; le premier qui passe est gardé : toutes
+//! les éditions et versions (compositeur, chansons) sont des BO de l'œuvre.
+//! Plusieurs œuvres sont cherchées à la fois, sous la limite de Deezer.
 //!
 //! Thèmes `bo_films`, `bo_series`, `bo_jeux` : identifiant = celui de
 //! l'œuvre, lien = numéro de l'album Deezer. Chaque œuvre est cherchée une
@@ -45,11 +47,31 @@ const PLANCHER: f64 = 1000.0;
 /// Étape marquée quand les BO de l'ancienne méthode ont été effacées.
 const METHOD_STEP: &str = "bo:methode-deezer";
 /// Étape marquée quand les œuvres restées sans BO avec les premières règles
-/// (recherche « album: » de Deezer ; refus quand plusieurs artistes) ont été
-/// remises à chercher.
-const RULES_STEP: &str = "bo:regles-4";
+/// (recherche « album: » de Deezer, refus quand plusieurs artistes, BO
+/// rangées par Deezer hors du genre Films) ont été remises à chercher.
+const RULES_STEP: &str = "bo:regles-5";
 
-/// Mots qui signalent une mention de BO dans un titre d'album.
+/// Œuvres cherchées en même temps (les demandes restent sous la limite de
+/// Deezer, réglée dans `http`).
+const WORKERS: usize = 6;
+
+/// Mots par lesquels un album se déclare lui-même BO.
+const SOUNDTRACK_WORDS: &[&str] = &[
+    "soundtrack",
+    "motion picture",
+    "original score",
+    "music from",
+    "songs from",
+    "ost",
+    "o s t",
+    "bande originale",
+    "b o",
+    "musique du film",
+    "musique originale",
+];
+
+/// Mots qui signalent une mention de BO ou d'édition dans un titre d'album
+/// (retirés avant de comparer au titre de l'œuvre).
 const MARKERS: &[&str] = &[
     "soundtrack",
     "score",
@@ -140,15 +162,68 @@ pub fn build(ctx: &mut Ctx) -> Res {
             .filter(|w| !ctx.db.done(&step(theme, &w.id)).unwrap_or(false))
             .collect();
         println!("BO ({works}) : {} à chercher", todo.len());
-        let total = todo.len();
-        let mut stats = Stats::default();
-        let mut done = 0usize;
-        for work in todo {
-            time_left()?;
-            let same_title = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
-            match search(genre, work, same_title, &mut stats) {
-                Ok(album) => {
-                    save(ctx, theme, work, album)?;
+        search_all(ctx, genre, works, theme, &todo, &titles)?;
+    }
+    Ok(())
+}
+
+/// Cherche les BO de `todo` avec plusieurs œuvres à la fois ; les résultats
+/// sont enregistrés ici, un par un, dans l'ordre où ils arrivent.
+fn search_all(
+    ctx: &mut Ctx,
+    genre: i64,
+    works: &str,
+    theme: &'static str,
+    todo: &[&Work],
+    titles: &HashMap<String, u32>,
+) -> Res {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let total = todo.len();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut stats = Stats::default();
+    let mut done = 0usize;
+    let mut outcome: Res = Ok(());
+    std::thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        for _ in 0..WORKERS {
+            let send = send.clone();
+            let (next, stop) = (&next, &stop);
+            scope.spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(work) = todo.get(i) else {
+                    break;
+                };
+                let same = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
+                let result = search(genre, work, same);
+                if send.send((*work, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(send);
+        for (work, result) in receive {
+            if outcome.is_err() {
+                continue;
+            }
+            if let Err(e) = time_left() {
+                stop.store(true, Ordering::Relaxed);
+                outcome = Err(e);
+                continue;
+            }
+            match result {
+                Ok((album, counts)) => {
+                    stats.add(&counts);
+                    if let Err(e) = save(ctx, theme, work, album) {
+                        stop.store(true, Ordering::Relaxed);
+                        outcome = Err(e);
+                        continue;
+                    }
                     done += 1;
                 }
                 // Œuvre non marquée : cherchée de nouveau au lancement suivant.
@@ -158,9 +233,9 @@ pub fn build(ctx: &mut Ctx) -> Res {
                 println!("  [BO {works}] {done} / {total} — {}", stats.line());
             }
         }
-        println!("  [BO {works}] {done} / {total} — {}", stats.line());
-    }
-    Ok(())
+    });
+    println!("  [BO {works}] {done} / {total} — {}", stats.line());
+    outcome
 }
 
 /// Comptes d'une recherche : trouvées, et pourquoi les autres ne l'ont pas
@@ -172,17 +247,26 @@ struct Stats {
     no_title: usize,
     /// Œuvres : albums au bon titre, tous refusés.
     refused: usize,
-    /// Albums refusés : genre, année, sans extrait.
+    /// Albums refusés : autre genre sans mention de BO, année, sans extrait.
     genre: usize,
     year: usize,
     preview: usize,
 }
 
 impl Stats {
+    fn add(&mut self, o: &Stats) {
+        self.found += o.found;
+        self.no_title += o.no_title;
+        self.refused += o.refused;
+        self.genre += o.genre;
+        self.year += o.year;
+        self.preview += o.preview;
+    }
+
     fn line(&self) -> String {
         format!(
             "{} trouvées — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
-             genre {}, année {}, sans extrait {}",
+             genre (sans mention de BO) {}, année {}, sans extrait {}",
             self.found,
             self.no_title,
             self.refused,
@@ -304,18 +388,15 @@ fn films_genre() -> Result<i64, String> {
 /// Une BO retenue : (numéro Deezer, titre, artiste, date).
 type Album = (i64, String, String, String);
 
-/// La BO d'une œuvre selon les règles du module, ou `None`. `same_title` :
-/// nombre d'œuvres de la base qui ont ce titre (elle comprise).
-fn search(
-    genre: i64,
-    work: &Work,
-    same_title: u32,
-    stats: &mut Stats,
-) -> Result<Option<Album>, String> {
+/// La BO d'une œuvre selon les règles du module, ou `None`, avec les
+/// comptes de cette recherche. `same_title` : nombre d'œuvres de la base qui
+/// ont ce titre (elle comprise).
+fn search(genre: i64, work: &Work, same_title: u32) -> Result<(Option<Album>, Stats), String> {
+    let mut stats = Stats::default();
     let wanted = normalize(&work.title);
     if wanted.is_empty() {
         stats.no_title += 1;
-        return Ok(None);
+        return Ok((None, stats));
     }
     // Recherche simple par titre : le filtre « album:"…" » de Deezer ne
     // renvoie pas les BO (vérifié : Interstellar → 14 albums sans rapport ;
@@ -323,35 +404,45 @@ fn search(
     let query = encode(&work.title);
     let found = deezer(&format!("{API}/search/album?q={query}&limit=100"))?;
     let albums = found["data"].as_array().cloned().unwrap_or_default();
-    let matching: Vec<&Value> = albums
-        .iter()
-        .filter(|a| normalize(&strip_markers(a["title"].as_str().unwrap_or_default())) == wanted)
-        .collect();
-    if matching.is_empty() {
-        stats.no_title += 1;
-        return Ok(None);
-    }
-    let mut kept: Vec<Album> = Vec::new();
-    for album in matching {
+    // Albums au titre de l'œuvre, du plus probable au moins probable : genre
+    // Films avec mention de BO, genre Films, autre genre avec mention de BO.
+    // Autre genre sans mention de BO : refusé (album sans rapport).
+    let mut candidates: Vec<(u8, i64)> = Vec::new();
+    let mut same_name = false;
+    for album in &albums {
+        let title = album["title"].as_str().unwrap_or_default();
+        if normalize(&strip_markers(title)) != wanted {
+            continue;
+        }
+        same_name = true;
         let Some(id) = album["id"].as_i64() else {
             continue;
         };
-        // Le genre est déjà dans la réponse de recherche : pas de demande
-        // inutile pour un album d'un autre genre.
-        if album["genre_id"].as_i64() != Some(genre) {
-            stats.genre += 1;
-            continue;
-        }
+        let films = album["genre_id"].as_i64() == Some(genre);
+        let declared = declares_soundtrack(title);
+        let rank = match (films, declared) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => {
+                stats.genre += 1;
+                continue;
+            }
+        };
+        candidates.push((rank, id));
+    }
+    if !same_name {
+        stats.no_title += 1;
+        return Ok((None, stats));
+    }
+    candidates.sort();
+    for (_, id) in candidates {
         let detail = deezer(&format!("{API}/album/{id}"))?;
         let date = detail["release_date"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
         let year: i32 = date.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
-        let in_genre = detail["genre_id"].as_i64() == Some(genre)
-            || detail["genres"]["data"]
-                .as_array()
-                .is_some_and(|g| g.iter().any(|g| g["id"].as_i64() == Some(genre)));
         let playable = detail["tracks"]["data"].as_array().is_some_and(|t| {
             t.iter()
                 .any(|t| !t["preview"].as_str().unwrap_or_default().is_empty())
@@ -363,14 +454,13 @@ fn search(
         } else {
             year >= work.year - 1
         };
-        if !in_genre {
-            stats.genre += 1;
-        } else if !year_ok {
+        if !year_ok {
             stats.year += 1;
         } else if !playable {
             stats.preview += 1;
         } else {
-            kept.push((
+            stats.found += 1;
+            let album = (
                 id,
                 detail["title"].as_str().unwrap_or_default().to_owned(),
                 detail["artist"]["name"]
@@ -378,21 +468,20 @@ fn search(
                     .unwrap_or_default()
                     .to_owned(),
                 date,
-            ));
+            );
+            return Ok((Some(album), stats));
         }
     }
-    if kept.is_empty() {
-        stats.refused += 1;
-        return Ok(None);
-    }
-    // Plusieurs BO (compositeur, chansons, éditions) : l'année la plus proche
-    // de l'œuvre, puis la plus ancienne.
-    kept.sort_by_key(|a| {
-        let year: i32 = a.3.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
-        ((year - work.year).abs(), a.3.clone())
-    });
-    stats.found += 1;
-    Ok(kept.into_iter().next())
+    stats.refused += 1;
+    Ok((None, stats))
+}
+
+/// Le titre d'album se déclare-t-il lui-même BO ?
+fn declares_soundtrack(title: &str) -> bool {
+    let t = format!(" {} ", normalize(title));
+    SOUNDTRACK_WORDS
+        .iter()
+        .any(|m| t.contains(&format!(" {m} ")))
 }
 
 /// Enregistre le résultat d'une œuvre (avec ou sans BO) : elle n'est plus
@@ -533,6 +622,19 @@ mod tests {
         ] {
             assert_eq!(normalize(&strip_markers(album)), title, "{album}");
         }
+    }
+
+    #[test]
+    fn bo_declaree() {
+        assert!(declares_soundtrack(
+            "Guardians of the Galaxy (Original Motion Picture Soundtrack)"
+        ));
+        assert!(declares_soundtrack("Amélie (Bande originale du film)"));
+        assert!(declares_soundtrack(
+            "Inception (Music from the Motion Picture)"
+        ));
+        assert!(!declares_soundtrack("Up (Deluxe Edition)"));
+        assert!(!declares_soundtrack("Halloween"));
     }
 
     #[test]
