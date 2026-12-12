@@ -8,11 +8,12 @@
 //! 2. son titre, sans les mentions habituelles (« Original Motion Picture
 //!    Soundtrack », « Bande originale du film »…), est exactement le titre
 //!    original de l'œuvre ;
-//! 3. il est sorti la même année que l'œuvre, à un an près ;
+//! 3. il n'est pas sorti avant l'œuvre (à un an près) ; si plusieurs œuvres de
+//!    la base ont ce titre (remakes…), il est sorti la même année qu'elle, à
+//!    un an près (les BO sont souvent rééditées : date de Deezer plus tardive) ;
 //! 4. il a au moins un extrait ;
 //! 5. il n'y a qu'un candidat (les éditions d'un même album par le même
-//!    artiste comptent pour un : la plus ancienne est gardée), et aucune autre
-//!    œuvre de la base n'a ce titre et cette année.
+//!    artiste comptent pour un : la plus ancienne est gardée).
 //!
 //! Thèmes `bo_films`, `bo_series`, `bo_jeux` : identifiant = celui de
 //! l'œuvre, lien = numéro de l'album Deezer. Chaque œuvre est cherchée une
@@ -42,6 +43,9 @@ const PLANCHER: f64 = 1000.0;
 
 /// Étape marquée quand les BO de l'ancienne méthode ont été effacées.
 const METHOD_STEP: &str = "bo:methode-deezer";
+/// Étape marquée quand les œuvres restées sans BO avec les premières règles
+/// (année exigée même sans remake) ont été remises à chercher.
+const RULES_STEP: &str = "bo:regles-2";
 
 /// Mots qui signalent une mention de BO dans un titre d'album.
 const MARKERS: &[&str] = &[
@@ -95,29 +99,41 @@ pub fn build(ctx: &mut Ctx) -> Res {
         ctx.db.mark(METHOD_STEP)?;
         println!("BO : anciennes BO effacées ; une seule méthode désormais (Deezer).");
     }
+    // Une seule fois : les œuvres restées sans BO avec les premières règles
+    // sont cherchées de nouveau (celles qui en ont une la gardent).
+    if !ctx.db.done(RULES_STEP)? {
+        for (_, theme) in KINDS {
+            let prefix = format!("bo:{theme}:");
+            ctx.db
+                .conn()
+                .execute(
+                    "DELETE FROM progress
+                     WHERE substr(step, 1, length(?1)) = ?1
+                       AND substr(step, length(?1) + 1) NOT IN
+                           (SELECT id FROM items WHERE theme = ?2)",
+                    [prefix.as_str(), theme],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        ctx.db.mark(RULES_STEP)?;
+        println!("BO : œuvres sans BO remises à chercher (règle de l'année corrigée).");
+    }
     let genre = films_genre()?;
     for (works, theme) in KINDS {
-        let (all, twins) = works_of(ctx, works)?;
+        let (all, titles) = works_of(ctx, works)?;
         let todo: Vec<&Work> = all
             .iter()
             .filter(|w| !ctx.db.done(&step(theme, &w.id)).unwrap_or(false))
             .collect();
         println!("BO ({works}) : {} à chercher", todo.len());
         let total = todo.len();
-        let (mut done, mut found) = (0usize, 0usize);
+        let mut stats = Stats::default();
+        let mut done = 0usize;
         for work in todo {
             time_left()?;
-            let key = (normalize(&work.title), work.year);
-            let result = if twins.get(&key).copied().unwrap_or(0) > 1 {
-                Ok(None)
-            } else {
-                search(genre, work)
-            };
-            match result {
+            let same_title = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
+            match search(genre, work, same_title, &mut stats) {
                 Ok(album) => {
-                    if album.is_some() {
-                        found += 1;
-                    }
                     save(ctx, theme, work, album)?;
                     done += 1;
                 }
@@ -125,12 +141,46 @@ pub fn build(ctx: &mut Ctx) -> Res {
                 Err(e) => report(&format!("BO {works} {} : {e}", work.id)),
             }
             if done % 500 == 0 && done > 0 {
-                println!("  [BO {works}] {done} / {total} — {found} trouvées");
+                println!("  [BO {works}] {done} / {total} — {}", stats.line());
             }
         }
-        println!("  [BO {works}] {done} / {total} — {found} trouvées");
+        println!("  [BO {works}] {done} / {total} — {}", stats.line());
     }
     Ok(())
+}
+
+/// Comptes d'une recherche : trouvées, et pourquoi les autres ne l'ont pas
+/// été (œuvres), et pourquoi des albums au bon titre ont été refusés.
+#[derive(Default)]
+struct Stats {
+    found: usize,
+    /// Œuvres : aucun album à ce titre.
+    no_title: usize,
+    /// Œuvres : albums de plusieurs artistes.
+    ambiguous: usize,
+    /// Œuvres : albums au bon titre, tous refusés.
+    refused: usize,
+    /// Albums refusés : genre, année, sans extrait.
+    genre: usize,
+    year: usize,
+    preview: usize,
+}
+
+impl Stats {
+    fn line(&self) -> String {
+        format!(
+            "{} trouvées — sans BO : aucun album à ce titre {}, albums refusés {}, \
+             plusieurs artistes {} — albums refusés : \
+             genre {}, année {}, sans extrait {}",
+            self.found,
+            self.no_title,
+            self.refused,
+            self.ambiguous,
+            self.genre,
+            self.year,
+            self.preview
+        )
+    }
 }
 
 fn step(theme: &str, id: &str) -> String {
@@ -144,13 +194,9 @@ fn report(e: &str) {
 }
 
 /// Les œuvres à chercher (au-dessus du plancher, les plus connues d'abord),
-/// et le nombre d'œuvres de la base par (titre, année) : un titre partagé
-/// n'est pas cherché.
+/// et le nombre d'œuvres de la base par titre (remakes…).
 #[allow(clippy::type_complexity)]
-fn works_of(
-    ctx: &mut Ctx,
-    works: &str,
-) -> Result<(Vec<Work>, HashMap<(String, i32), u32>), String> {
+fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u32>), String> {
     let conn = ctx.db.conn();
     let mut stmt = conn
         .prepare(
@@ -189,9 +235,9 @@ fn works_of(
         max = max.max(notoriety);
         all.push((Work { id, title, year }, notoriety));
     }
-    let mut twins: HashMap<(String, i32), u32> = HashMap::new();
+    let mut titles: HashMap<String, u32> = HashMap::new();
     for (w, _) in &all {
-        *twins.entry((normalize(&w.title), w.year)).or_default() += 1;
+        *titles.entry(normalize(&w.title)).or_default() += 1;
     }
     let floor = (max as f64 / PLANCHER).max(1.0);
     let mut kept: Vec<(Work, i64)> = all
@@ -199,7 +245,7 @@ fn works_of(
         .filter(|(_, n)| *n as f64 >= floor)
         .collect();
     kept.sort_by(|a, b| b.1.cmp(&a.1));
-    Ok((kept.into_iter().map(|(w, _)| w).collect(), twins))
+    Ok((kept.into_iter().map(|(w, _)| w).collect(), titles))
 }
 
 /// Demande à Deezer ; « trop de demandes » (code 4 dans la réponse) :
@@ -248,20 +294,32 @@ fn films_genre() -> Result<i64, String> {
 /// Une BO retenue : (numéro Deezer, titre, artiste, date).
 type Album = (i64, String, String, String);
 
-/// La BO d'une œuvre selon les règles du module, ou `None`.
-fn search(genre: i64, work: &Work) -> Result<Option<Album>, String> {
+/// La BO d'une œuvre selon les règles du module, ou `None`. `same_title` :
+/// nombre d'œuvres de la base qui ont ce titre (elle comprise).
+fn search(
+    genre: i64,
+    work: &Work,
+    same_title: u32,
+    stats: &mut Stats,
+) -> Result<Option<Album>, String> {
     let wanted = normalize(&work.title);
     if wanted.is_empty() {
+        stats.no_title += 1;
         return Ok(None);
     }
     let query = encode(&format!("album:\"{}\"", work.title));
     let found = deezer(&format!("{API}/search/album?q={query}&limit=100"))?;
     let albums = found["data"].as_array().cloned().unwrap_or_default();
-    let mut kept: Vec<Album> = Vec::new();
-    for album in albums
+    let matching: Vec<&Value> = albums
         .iter()
         .filter(|a| normalize(&strip_markers(a["title"].as_str().unwrap_or_default())) == wanted)
-    {
+        .collect();
+    if matching.is_empty() {
+        stats.no_title += 1;
+        return Ok(None);
+    }
+    let mut kept: Vec<Album> = Vec::new();
+    for album in matching {
         let Some(id) = album["id"].as_i64() else {
             continue;
         };
@@ -279,7 +337,20 @@ fn search(genre: i64, work: &Work) -> Result<Option<Album>, String> {
             t.iter()
                 .any(|t| !t["preview"].as_str().unwrap_or_default().is_empty())
         });
-        if in_genre && playable && (year - work.year).abs() <= 1 {
+        // Titre unique dans la base : une date plus tardive est une
+        // réédition. Remakes : même année, à un an près.
+        let year_ok = if same_title > 1 {
+            (year - work.year).abs() <= 1
+        } else {
+            year >= work.year - 1
+        };
+        if !in_genre {
+            stats.genre += 1;
+        } else if !year_ok {
+            stats.year += 1;
+        } else if !playable {
+            stats.preview += 1;
+        } else {
             kept.push((
                 id,
                 detail["title"].as_str().unwrap_or_default().to_owned(),
@@ -292,15 +363,18 @@ fn search(genre: i64, work: &Work) -> Result<Option<Album>, String> {
         }
     }
     let Some(first) = kept.first() else {
+        stats.refused += 1;
         return Ok(None);
     };
     // Candidats d'artistes différents : on ne choisit pas.
     let artist = normalize(&first.2);
     if kept.iter().any(|a| normalize(&a.2) != artist) {
+        stats.ambiguous += 1;
         return Ok(None);
     }
     // Éditions d'un même album : la plus ancienne.
     kept.sort_by(|a, b| a.3.cmp(&b.3));
+    stats.found += 1;
     Ok(kept.into_iter().next())
 }
 
