@@ -53,25 +53,50 @@ pub fn build(ctx: &mut Ctx) -> Res {
                 // Ordre imposé : partir des quelques milliers d'œuvres qui ont
                 // une BO (P406), pas du million d'œuvres qui ont un
                 // identifiant (le serveur dépasserait son temps).
-                "SELECT ?ext ?rg WHERE {{ hint:Query hint:optimizer \"None\" . \
-                 ?w wdt:P406 ?album . ?album wdt:P436 ?rg . ?w wdt:{property} ?ext . }}"
+                // Numéro Deezer de l'album (P2723) quand Wikidata le connaît :
+                // MusicBrainz n'est alors pas nécessaire.
+                "SELECT ?ext ?rg ?dz WHERE {{ hint:Query hint:optimizer \"None\" . \
+                 ?w wdt:P406 ?album . ?album wdt:P436 ?rg . ?w wdt:{property} ?ext . \
+                 OPTIONAL {{ ?album wdt:P2723 ?dz . }} }}"
             ),
             &format!("BO ({works})"),
         )?;
-        let todo: Vec<(String, String)> = rows
+        let have: HashSet<String> = ctx.db.ids(theme)?.into_iter().collect();
+        let mut todo: Vec<(String, String, Option<String>)> = rows
             .iter()
-            .filter_map(|r| Some((known.get(r.get("ext")?)?.clone(), r.get("rg")?.clone())))
+            .filter_map(|r| {
+                Some((
+                    known.get(r.get("ext")?)?.clone(),
+                    r.get("rg")?.clone(),
+                    r.get("dz").cloned(),
+                ))
+            })
             .collect::<HashSet<_>>()
             .into_iter()
-            .filter(|(ext, _)| !ctx.db.done(&format!("bo:{theme}:{ext}")).unwrap_or(false))
+            .filter(|(ext, _, dz)| {
+                // Pas encore cherchée, ou cherchée sans succès alors que
+                // Wikidata donne maintenant son album Deezer.
+                !ctx.db.done(&format!("bo:{theme}:{ext}")).unwrap_or(false)
+                    || (dz.is_some()
+                        && !have.contains(ext)
+                        && !ctx
+                            .db
+                            .done(&format!("bo-deezer:{theme}:{ext}"))
+                            .unwrap_or(false))
+            })
             .collect();
+        // Celles dont Wikidata donne l'album Deezer d'abord (immédiates).
+        todo.sort_by_key(|(_, _, dz)| dz.is_none());
         println!("BO ({works}) : {} à chercher", todo.len());
         let mut found = 0usize;
-        for (n, (ext, rg)) in todo.iter().enumerate() {
+        for (n, (ext, rg, dz)) in todo.iter().enumerate() {
             time_left()?;
             // Une BO illisible (album supprimé, réponse erronée…) : signalée,
             // redemandée au lancement suivant, sans arrêter les autres.
-            let found_album = match album(rg) {
+            let found_album = match direct(dz.as_deref()).and_then(|d| match d {
+                Some(a) => Ok(Some(a)),
+                None => album(rg),
+            }) {
                 Ok(a) => a,
                 Err(e) => {
                     let e = format!("BO {works} {ext} : {e}");
@@ -96,6 +121,9 @@ pub fn build(ctx: &mut Ctx) -> Res {
                 None => Vec::new(),
             };
             ctx.db.save_step(&format!("bo:{theme}:{ext}"), &items)?;
+            if dz.is_some() {
+                ctx.db.mark(&format!("bo-deezer:{theme}:{ext}"))?;
+            }
             if (n + 1) % 100 == 0 {
                 println!(
                     "  [BO {works}] {} / {} — {found} trouvées",
@@ -121,6 +149,28 @@ fn slugs(ctx: &mut Ctx) -> Result<HashMap<String, String>, String> {
         .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?)))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// L'album Deezer donné par Wikidata, s'il existe et a des extraits.
+fn direct(deezer: Option<&str>) -> Result<Option<(String, String, String)>, String> {
+    let Some(id) = deezer.filter(|d| d.chars().all(|c| c.is_ascii_digit())) else {
+        return Ok(None);
+    };
+    let album = http::get_json(&format!("https://api.deezer.com/album/{id}"), &[])?;
+    if !album["error"].is_null() {
+        return Ok(None);
+    }
+    let playable = album["tracks"]["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["preview"].as_str().is_some_and(|p| !p.is_empty()));
+    if !playable {
+        return Ok(None);
+    }
+    let title = album["title"].as_str().unwrap_or_default().to_owned();
+    let barcode = album["upc"].as_str().unwrap_or_default().to_owned();
+    Ok(Some((id.to_owned(), title, barcode)))
 }
 
 /// L'album Deezer d'une BO (groupe de sorties MusicBrainz) : (numéro Deezer,
