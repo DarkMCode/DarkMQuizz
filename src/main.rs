@@ -15,6 +15,7 @@
 //!   qui a changé).
 
 mod aop;
+mod bo;
 mod db;
 mod deezer;
 mod geo;
@@ -191,6 +192,11 @@ fn sources() -> Vec<Source> {
             name: "Musique (Deezer)",
             check: deezer::check,
             build: deezer::build,
+        },
+        Source {
+            name: "Bandes originales (Wikidata, MusicBrainz, Deezer)",
+            check: bo::check,
+            build: bo::build,
         },
         Source {
             name: "Animaux (iNaturalist)",
