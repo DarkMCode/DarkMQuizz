@@ -1,148 +1,140 @@
 //! Bandes originales (paquet E du jeu) : pour chaque film, série ou jeu vidéo
-//! de la base, l'album Deezer de sa BO officielle, trouvé une fois pour
+//! assez connu de la base, l'album Deezer de sa BO, trouvé une fois pour
 //! toutes ; le jeu n'a plus qu'à lire un extrait.
 //!
-//! Chaîne sûre : Wikidata relie l'œuvre (identifiant TMDB ou IGDB) à son
-//! album BO (P406) et à l'identifiant MusicBrainz de cet album (P436) →
-//! MusicBrainz donne ses codes-barres → Deezer retrouve l'album exact par son
-//! code-barres. Thèmes `bo_films`, `bo_series`, `bo_jeux` : identifiant =
-//! celui de l'œuvre, lien = numéro de l'album Deezer.
+//! Une seule méthode, Deezer, pour toutes les BO. Un album n'est retenu que
+//! si toutes ces règles sont vraies :
+//! 1. il est classé dans le genre « Films/Jeux vidéo » de Deezer ;
+//! 2. son titre, sans les mentions habituelles (« Original Motion Picture
+//!    Soundtrack », « Bande originale du film »…), est exactement le titre
+//!    original de l'œuvre ;
+//! 3. il est sorti la même année que l'œuvre, à un an près ;
+//! 4. il a au moins un extrait ;
+//! 5. il n'y a qu'un candidat (les éditions d'un même album par le même
+//!    artiste comptent pour un : la plus ancienne est gardée), et aucune autre
+//!    œuvre de la base n'a ce titre et cette année.
 //!
-//! Chaque œuvre est cherchée une seule fois (étape `bo:<thème>:<id>`) :
-//! seules les nouvelles le sont aux lancements suivants.
+//! Thèmes `bo_films`, `bo_series`, `bo_jeux` : identifiant = celui de
+//! l'œuvre, lien = numéro de l'album Deezer. Chaque œuvre est cherchée une
+//! seule fois (étape `bo:<thème>:<id>`) : seules les nouvelles le sont aux
+//! lancements suivants.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::{Ctx, Res, db::Item, http, time_left, wd};
+use crate::{db::Item, http, time_left, Ctx, Res};
 
-/// (thème des œuvres, propriété Wikidata de leur identifiant, thème des BO).
-const KINDS: &[(&str, &str, &str)] = &[
-    ("films", "P4947", "bo_films"),
-    ("series", "P4983", "bo_series"),
-    ("jeux", "P5794", "bo_jeux"),
+const API: &str = "https://api.deezer.com";
+
+/// (thème des œuvres, thème des BO).
+const KINDS: &[(&str, &str)] = &[
+    ("films", "bo_films"),
+    ("series", "bo_series"),
+    ("jeux", "bo_jeux"),
 ];
 
-/// Codes-barres essayés au plus par album.
-const BARCODES: usize = 3;
+/// Œuvres cherchées : celles que le jeu peut poser, c'est-à-dire au-dessus
+/// du plancher de notoriété du jeu (la plus connue ÷ 1000).
+const PLANCHER: f64 = 1000.0;
+
+/// Étape marquée quand les BO de l'ancienne méthode ont été effacées.
+const METHOD_STEP: &str = "bo:methode-deezer";
+
+/// Mots qui signalent une mention de BO dans un titre d'album.
+const MARKERS: &[&str] = &[
+    "soundtrack",
+    "score",
+    "ost",
+    "o s t",
+    "motion picture",
+    "music from",
+    "music inspired",
+    "songs from",
+    "inspired by",
+    "original",
+    "bande originale",
+    "b o",
+    "musique du film",
+    "musique originale",
+    "the film",
+    "film",
+    "movie",
+    "series",
+    "serie",
+    "game",
+    "video game",
+    "jeu video",
+];
 
 pub fn check() -> Result<(), String> {
-    http::get_json(
-        "https://musicbrainz.org/ws/2/release-group?query=soundtrack&limit=1&fmt=json",
-        &[],
-    )
-    .map(|_| ())
+    films_genre().map(|_| ())
+}
+
+/// Une œuvre à chercher.
+struct Work {
+    id: String,
+    title: String,
+    year: i32,
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
-    for (works, property, theme) in KINDS {
-        // Identifiant Wikidata → identifiant de l'œuvre dans la base (pour les
-        // jeux, Wikidata donne le nom court IGDB, gardé dans `data.slug`).
-        let known: HashMap<String, String> = if *works == "jeux" {
-            slugs(ctx)?
-        } else {
+    // Une seule fois : les BO trouvées par l'ancienne méthode sont effacées,
+    // pour que toutes viennent de la même.
+    if !ctx.db.done(METHOD_STEP)? {
+        for (_, theme) in KINDS {
             ctx.db
-                .ids(works)?
-                .into_iter()
-                .map(|id| (id.clone(), id))
-                .collect()
-        };
-        let rows = wd::query_all(
-            &format!(
-                // Ordre imposé : partir des quelques milliers d'œuvres qui ont
-                // une BO (P406), pas du million d'œuvres qui ont un
-                // identifiant (le serveur dépasserait son temps).
-                // Numéro Deezer de l'album (P2723) quand Wikidata le connaît :
-                // MusicBrainz n'est alors pas nécessaire.
-                "SELECT ?ext ?rg ?dz WHERE {{ hint:Query hint:optimizer \"None\" . \
-                 ?w wdt:P406 ?album . ?album wdt:P436 ?rg . ?w wdt:{property} ?ext . \
-                 OPTIONAL {{ ?album wdt:P2723 ?dz . }} }}"
-            ),
-            &format!("BO ({works})"),
-        )?;
-        let have: HashSet<String> = ctx.db.ids(theme)?.into_iter().collect();
-        let mut todo: Vec<(String, String, Option<String>)> = rows
+                .conn()
+                .execute("DELETE FROM items WHERE theme = ?1", [theme])
+                .map_err(|e| e.to_string())?;
+        }
+        ctx.db.forget("bo:")?;
+        ctx.db.forget("bo-deezer:")?;
+        ctx.db.mark(METHOD_STEP)?;
+        println!("BO : anciennes BO effacées ; une seule méthode désormais (Deezer).");
+    }
+    let genre = films_genre()?;
+    for (works, theme) in KINDS {
+        let (all, twins) = works_of(ctx, works)?;
+        let todo: Vec<&Work> = all
             .iter()
-            .filter_map(|r| {
-                Some((
-                    known.get(r.get("ext")?)?.clone(),
-                    r.get("rg")?.clone(),
-                    r.get("dz").cloned(),
-                ))
-            })
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter(|(ext, _, dz)| {
-                // Pas encore cherchée, ou cherchée sans succès alors que
-                // Wikidata donne maintenant son album Deezer.
-                !ctx.db.done(&format!("bo:{theme}:{ext}")).unwrap_or(false)
-                    || (dz.is_some()
-                        && !have.contains(ext)
-                        && !ctx
-                            .db
-                            .done(&format!("bo-deezer:{theme}:{ext}"))
-                            .unwrap_or(false))
-            })
+            .filter(|w| !ctx.db.done(&step(theme, &w.id)).unwrap_or(false))
             .collect();
-        // Celles dont Wikidata donne l'album Deezer d'abord (immédiates).
-        todo.sort_by_key(|(_, _, dz)| dz.is_none());
         println!("BO ({works}) : {} à chercher", todo.len());
         let total = todo.len();
-        let mut done_count = 0usize;
-        let mut found = 0usize;
-        // 1. Album Deezer donné par Wikidata : une seule vérification Deezer.
-        let mut by_barcode: Vec<(String, String, bool)> = Vec::new();
-        for (ext, rg, dz) in &todo {
-            if dz.is_none() {
-                by_barcode.push((ext.clone(), rg.clone(), false));
-                continue;
-            }
+        let (mut done, mut found) = (0usize, 0usize);
+        for work in todo {
             time_left()?;
-            match direct(dz.as_deref()) {
-                Ok(Some(a)) => {
-                    found += 1;
-                    save(ctx, theme, ext, rg, Some(a), true)?;
-                    done_count += 1;
-                }
-                Ok(None) => by_barcode.push((ext.clone(), rg.clone(), true)),
-                Err(e) => report(&format!("BO {works} {ext} : {e}")),
-            }
-        }
-        // 2. Les autres : codes-barres demandés à MusicBrainz par lots de 25
-        // BO (une demande par lot au lieu d'une par BO), puis album Deezer
-        // par code-barres.
-        for chunk in by_barcode.chunks(BATCH) {
-            time_left()?;
-            let ids: Vec<&str> = chunk.iter().map(|(_, rg, _)| rg.as_str()).collect();
-            let barcodes = match barcodes_of(&ids) {
-                Ok(b) => b,
-                Err(e) => {
-                    // Lot illisible : redemandé au lancement suivant.
-                    report(&format!("BO {works} (lot de {}) : {e}", ids.len()));
-                    continue;
-                }
+            let key = (normalize(&work.title), work.year);
+            let result = if twins.get(&key).copied().unwrap_or(0) > 1 {
+                Ok(None)
+            } else {
+                search(genre, work)
             };
-            for (ext, rg, had_deezer) in chunk {
-                let list = barcodes.get(rg).cloned().unwrap_or_default();
-                match by_barcodes(&list) {
-                    Ok(a) => {
-                        if a.is_some() {
-                            found += 1;
-                        }
-                        save(ctx, theme, ext, rg, a, *had_deezer)?;
-                        done_count += 1;
+            match result {
+                Ok(album) => {
+                    if album.is_some() {
+                        found += 1;
                     }
-                    Err(e) => report(&format!("BO {works} {ext} : {e}")),
+                    save(ctx, theme, work, album)?;
+                    done += 1;
                 }
-                if done_count % 100 == 0 && done_count > 0 {
-                    println!("  [BO {works}] {done_count} / {total} — {found} trouvées");
-                }
+                // Œuvre non marquée : cherchée de nouveau au lancement suivant.
+                Err(e) => report(&format!("BO {works} {} : {e}", work.id)),
+            }
+            if done % 500 == 0 && done > 0 {
+                println!("  [BO {works}] {done} / {total} — {found} trouvées");
             }
         }
-        println!("  [BO {works}] {done_count} / {total} — {found} trouvées");
+        println!("  [BO {works}] {done} / {total} — {found} trouvées");
     }
     Ok(())
+}
+
+fn step(theme: &str, id: &str) -> String {
+    format!("bo:{theme}:{id}")
 }
 
 /// Erreur signalée (journal et journal des erreurs), sans arrêter l'étape.
@@ -151,139 +143,301 @@ fn report(e: &str) {
     crate::log(e);
 }
 
-/// Enregistre le résultat d'une œuvre (avec ou sans BO) : elle n'est plus
-/// cherchée aux lancements suivants.
-fn save(
+/// Les œuvres à chercher (au-dessus du plancher, les plus connues d'abord),
+/// et le nombre d'œuvres de la base par (titre, année) : un titre partagé
+/// n'est pas cherché.
+#[allow(clippy::type_complexity)]
+fn works_of(
     ctx: &mut Ctx,
-    theme: &'static str,
-    ext: &str,
-    rg: &str,
-    album: Option<(String, String, String)>,
-    had_deezer: bool,
-) -> Res {
-    let items = match album {
-        Some((deezer, title, barcode)) => vec![Item {
-            theme,
-            subset: "tous".to_owned(),
-            id: ext.to_owned(),
-            name: title,
-            notoriety: 0,
-            link: deezer,
-            data: json!({ "musicbrainz": rg, "code_barres": barcode }).to_string(),
-        }],
-        None => Vec::new(),
-    };
-    ctx.db.save_step(&format!("bo:{theme}:{ext}"), &items)?;
-    if had_deezer {
-        ctx.db.mark(&format!("bo-deezer:{theme}:{ext}"))?;
-    }
-    Ok(())
-}
-
-/// Encode un texte pour une adresse web.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-/// BO par demande à MusicBrainz.
-const BATCH: usize = 25;
-
-/// Codes-barres des sorties de plusieurs groupes de sorties MusicBrainz, en
-/// une recherche (pages de 100 sorties) : groupe → codes-barres.
-fn barcodes_of(groups: &[&str]) -> Result<HashMap<String, Vec<String>>, String> {
-    let query = format!("rgid:({})", groups.join(" OR "));
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    let mut offset = 0u64;
-    loop {
-        let url = format!(
-            "https://musicbrainz.org/ws/2/release?query={}&fmt=json&limit=100&offset={offset}",
-            encode(&query)
-        );
-        let page = http::get_json(&url, &[])?;
-        let releases = page["releases"].as_array().cloned().unwrap_or_default();
-        for r in &releases {
-            let (Some(group), Some(barcode)) =
-                (r["release-group"]["id"].as_str(), r["barcode"].as_str())
-            else {
-                continue;
-            };
-            let barcode = barcode.trim();
-            if !barcode.is_empty() && barcode.chars().all(|c| c.is_ascii_digit()) {
-                let list = out.entry(group.to_owned()).or_default();
-                if !list.iter().any(|b| b == barcode) {
-                    list.push(barcode.to_owned());
-                }
-            }
-        }
-        offset += releases.len() as u64;
-        let count = page["count"].as_u64().unwrap_or(0);
-        if releases.is_empty() || offset >= count {
-            return Ok(out);
-        }
-    }
-}
-
-/// Jeux de la base : nom court IGDB → identifiant IGDB.
-fn slugs(ctx: &mut Ctx) -> Result<HashMap<String, String>, String> {
+    works: &str,
+) -> Result<(Vec<Work>, HashMap<(String, i32), u32>), String> {
     let conn = ctx.db.conn();
     let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT id, json_extract(data, '$.slug') FROM items
-             WHERE theme = 'jeux' AND json_extract(data, '$.slug') IS NOT NULL",
+            "SELECT id, MAX(name), MAX(notoriety), MAX(data) FROM items
+             WHERE theme = ?1 GROUP BY id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?)))
+        .query_map([works], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    let mut all = Vec::new();
+    let mut max = 0i64;
+    for row in rows {
+        let (id, name, notoriety, data) = row.map_err(|e| e.to_string())?;
+        let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+        let title = data["original"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&name)
+            .to_owned();
+        let year = data["date"]
+            .as_str()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse().ok())
+            .or_else(|| data["annee"].as_i64().map(|y| y as i32));
+        let Some(year) = year else {
+            continue;
+        };
+        max = max.max(notoriety);
+        all.push((Work { id, title, year }, notoriety));
+    }
+    let mut twins: HashMap<(String, i32), u32> = HashMap::new();
+    for (w, _) in &all {
+        *twins.entry((normalize(&w.title), w.year)).or_default() += 1;
+    }
+    let floor = (max as f64 / PLANCHER).max(1.0);
+    let mut kept: Vec<(Work, i64)> = all
+        .into_iter()
+        .filter(|(_, n)| *n as f64 >= floor)
+        .collect();
+    kept.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok((kept.into_iter().map(|(w, _)| w).collect(), twins))
 }
 
-/// L'album Deezer donné par Wikidata, s'il existe et a des extraits.
-fn direct(deezer: Option<&str>) -> Result<Option<(String, String, String)>, String> {
-    let Some(id) = deezer.filter(|d| d.chars().all(|c| c.is_ascii_digit())) else {
+/// Demande à Deezer ; « trop de demandes » (code 4 dans la réponse) :
+/// nouvel essai après une pause (3 au plus).
+fn deezer(url: &str) -> Result<Value, String> {
+    let mut last = String::new();
+    for attempt in 1..=3u64 {
+        let json = http::get_json(url, &[])?;
+        let error = json.as_object().and_then(|o| o.get("error")).cloned();
+        match error {
+            None => return Ok(json),
+            Some(error) if error["code"].as_i64() == Some(4) => {
+                last = format!("Deezer : {error}");
+                std::thread::sleep(Duration::from_secs(5 * attempt));
+            }
+            Some(error) => return Err(format!("Deezer : {error}")),
+        }
+    }
+    Err(last)
+}
+
+/// Numéro du genre « Films/Jeux vidéo » de Deezer.
+fn films_genre() -> Result<i64, String> {
+    let genres = deezer(&format!("{API}/genre"))?;
+    let list = genres["data"]
+        .as_array()
+        .ok_or("Deezer : liste des genres absente")?;
+    let found: Vec<&Value> = list
+        .iter()
+        .filter(|g| normalize(g["name"].as_str().unwrap_or_default()).contains("film"))
+        .collect();
+    match found.as_slice() {
+        [one] => one["id"]
+            .as_i64()
+            .ok_or_else(|| "Deezer : numéro du genre Films absent".to_owned()),
+        _ => Err(format!(
+            "Deezer : genre « Films » introuvable ou ambigu : {}",
+            list.iter()
+                .map(|g| format!("{} {}", g["id"], g["name"]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Une BO retenue : (numéro Deezer, titre, artiste, date).
+type Album = (i64, String, String, String);
+
+/// La BO d'une œuvre selon les règles du module, ou `None`.
+fn search(genre: i64, work: &Work) -> Result<Option<Album>, String> {
+    let wanted = normalize(&work.title);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let query = encode(&format!("album:\"{}\"", work.title));
+    let found = deezer(&format!("{API}/search/album?q={query}&limit=100"))?;
+    let albums = found["data"].as_array().cloned().unwrap_or_default();
+    let mut kept: Vec<Album> = Vec::new();
+    for album in albums
+        .iter()
+        .filter(|a| normalize(&strip_markers(a["title"].as_str().unwrap_or_default())) == wanted)
+    {
+        let Some(id) = album["id"].as_i64() else {
+            continue;
+        };
+        let detail = deezer(&format!("{API}/album/{id}"))?;
+        let date = detail["release_date"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let year: i32 = date.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+        let in_genre = detail["genre_id"].as_i64() == Some(genre)
+            || detail["genres"]["data"]
+                .as_array()
+                .is_some_and(|g| g.iter().any(|g| g["id"].as_i64() == Some(genre)));
+        let playable = detail["tracks"]["data"].as_array().is_some_and(|t| {
+            t.iter()
+                .any(|t| !t["preview"].as_str().unwrap_or_default().is_empty())
+        });
+        if in_genre && playable && (year - work.year).abs() <= 1 {
+            kept.push((
+                id,
+                detail["title"].as_str().unwrap_or_default().to_owned(),
+                detail["artist"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                date,
+            ));
+        }
+    }
+    let Some(first) = kept.first() else {
         return Ok(None);
     };
-    let album = http::get_json(&format!("https://api.deezer.com/album/{id}"), &[])?;
-    if !album["error"].is_null() {
+    // Candidats d'artistes différents : on ne choisit pas.
+    let artist = normalize(&first.2);
+    if kept.iter().any(|a| normalize(&a.2) != artist) {
         return Ok(None);
     }
-    let playable = album["tracks"]["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|t| t["preview"].as_str().is_some_and(|p| !p.is_empty()));
-    if !playable {
-        return Ok(None);
-    }
-    let title = album["title"].as_str().unwrap_or_default().to_owned();
-    let barcode = album["upc"].as_str().unwrap_or_default().to_owned();
-    Ok(Some((id.to_owned(), title, barcode)))
+    // Éditions d'un même album : la plus ancienne.
+    kept.sort_by(|a, b| a.3.cmp(&b.3));
+    Ok(kept.into_iter().next())
 }
 
-/// L'album Deezer d'une BO d'après ses codes-barres : (numéro Deezer, titre,
-/// code-barres), s'il a des extraits.
-fn by_barcodes(barcodes: &[String]) -> Result<Option<(String, String, String)>, String> {
-    for barcode in barcodes.iter().take(BARCODES) {
-        let album = http::get_json(&format!("https://api.deezer.com/album/upc:{barcode}"), &[])?;
-        if !album["error"].is_null() {
-            continue;
-        }
-        let playable = album["tracks"]["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|t| t["preview"].as_str().is_some_and(|p| !p.is_empty()));
-        if let (true, Some(id)) = (playable, album["id"].as_u64()) {
-            let title = album["title"].as_str().unwrap_or_default().to_owned();
-            return Ok(Some((id.to_string(), title, barcode.clone())));
+/// Enregistre le résultat d'une œuvre (avec ou sans BO) : elle n'est plus
+/// cherchée aux lancements suivants.
+fn save(ctx: &mut Ctx, theme: &'static str, work: &Work, album: Option<Album>) -> Res {
+    let items = match album {
+        Some((deezer, title, artist, date)) => vec![Item {
+            theme,
+            subset: "tous".to_owned(),
+            id: work.id.clone(),
+            name: title,
+            notoriety: 0,
+            link: deezer.to_string(),
+            data: json!({ "artiste": artist, "date": date }).to_string(),
+        }],
+        None => Vec::new(),
+    };
+    ctx.db.save_step(&step(theme, &work.id), &items)?;
+    Ok(())
+}
+
+/// Encode un texte pour une adresse.
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
-    Ok(None)
+    out
+}
+
+/// Minuscules, sans accents ni ponctuation, espaces simples.
+fn normalize(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        let c = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            '&' => {
+                out.push_str(" and ");
+                continue;
+            }
+            c => c,
+        };
+        out.push(if c.is_alphanumeric() { c } else { ' ' });
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Le texte contient-il une mention de BO ?
+fn has_marker(text: &str) -> bool {
+    let t = format!(" {} ", normalize(text));
+    MARKERS.iter().any(|m| t.contains(&format!(" {m} ")))
+}
+
+/// Titre d'album sans ses mentions de BO : parties entre parenthèses ou
+/// crochets qui en contiennent, et fin après « - » ou « : » qui en contient.
+fn strip_markers(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut group = String::new();
+    for c in title.chars() {
+        match c {
+            '(' | '[' => {
+                if depth == 0 {
+                    group.clear();
+                } else {
+                    group.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if !has_marker(&group) {
+                        out.push('(');
+                        out.push_str(&group);
+                        out.push(')');
+                    }
+                } else {
+                    group.push(c);
+                }
+            }
+            _ if depth > 0 => group.push(c),
+            _ => out.push(c),
+        }
+    }
+    for sep in [" - ", ": ", " – "] {
+        if let Some(pos) = out.find(sep) {
+            if has_marker(&out[pos + sep.len()..]) {
+                out.truncate(pos);
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_retirees() {
+        for (album, title) in [
+            ("Inception (Music from the Motion Picture)", "inception"),
+            (
+                "Interstellar [Original Motion Picture Soundtrack]",
+                "interstellar",
+            ),
+            ("Drive - Original Motion Picture Soundtrack", "drive"),
+            ("Amélie (Bande originale du film)", "amelie"),
+            (
+                "Stranger Things (Music from the Netflix Original Series)",
+                "stranger things",
+            ),
+            ("The Last of Us (Video Game Soundtrack)", "the last of us"),
+            ("Up (Live)", "up live"),
+        ] {
+            assert_eq!(normalize(&strip_markers(album)), title, "{album}");
+        }
+    }
+
+    #[test]
+    fn adresse_encodee() {
+        assert_eq!(encode("album:\"Up\""), "album%3A%22Up%22");
+    }
 }

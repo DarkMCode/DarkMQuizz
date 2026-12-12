@@ -194,7 +194,7 @@ fn sources() -> Vec<Source> {
             build: deezer::build,
         },
         Source {
-            name: "Bandes originales (Wikidata, MusicBrainz, Deezer)",
+            name: "Bandes originales (Deezer)",
             check: bo::check,
             build: bo::build,
         },
