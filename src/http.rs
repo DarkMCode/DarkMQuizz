@@ -122,7 +122,23 @@ fn intervals() -> &'static Mutex<HashMap<String, Duration>> {
     })
 }
 
+/// Sites qui publient leur limite (Deezer : 50 demandes par 5 secondes) :
+/// leur rythme est toujours celui de cette limite, jamais un rythme ralenti
+/// gardé d'un lancement précédent ; un refus passager fait seulement
+/// attendre quelques secondes.
+fn published_limit(host: &str) -> bool {
+    host == "api.deezer.com"
+}
+
+/// Rythme actuel d'un site (affiché dans le journal).
+pub fn current_interval(host: &str) -> Duration {
+    interval(host)
+}
+
 fn interval(host: &str) -> Duration {
+    if published_limit(host) {
+        return base_interval(host);
+    }
     let map = intervals().lock().unwrap_or_else(|e| e.into_inner());
     map.get(host)
         .copied()
@@ -133,6 +149,11 @@ fn interval(host: &str) -> Duration {
 /// Refus « trop de demandes » : écart allongé de moitié (au plus
 /// `MAX_INTERVAL`) et enregistré.
 fn slow_down(host: &str) {
+    if published_limit(host) {
+        println!("  [{host}] trop de demandes : pause de 5 s (rythme inchangé : limite publiée)");
+        block(host, Duration::from_secs(5));
+        return;
+    }
     let mut map = intervals().lock().unwrap_or_else(|e| e.into_inner());
     let current = map
         .get(host)

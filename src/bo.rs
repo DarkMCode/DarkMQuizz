@@ -12,8 +12,9 @@
 //!    la base ont ce titre (remakes…), il est sorti la même année qu'elle, à
 //!    un an près (les BO sont souvent rééditées : date de Deezer plus tardive) ;
 //! 4. il a au moins un extrait ;
-//! 5. il n'y a qu'un candidat (les éditions d'un même album par le même
-//!    artiste comptent pour un : la plus ancienne est gardée).
+//! Plusieurs albums retenus (musique du compositeur, album des chansons,
+//! éditions…) : ce sont tous des BO de l'œuvre ; celui sorti l'année la plus
+//! proche de l'œuvre est gardé (le plus ancien à égalité).
 //!
 //! Thèmes `bo_films`, `bo_series`, `bo_jeux` : identifiant = celui de
 //! l'œuvre, lien = numéro de l'album Deezer. Chaque œuvre est cherchée une
@@ -44,9 +45,9 @@ const PLANCHER: f64 = 1000.0;
 /// Étape marquée quand les BO de l'ancienne méthode ont été effacées.
 const METHOD_STEP: &str = "bo:methode-deezer";
 /// Étape marquée quand les œuvres restées sans BO avec les premières règles
-/// (recherche « album: » de Deezer, qui ne trouve pas les BO) ont été
+/// (recherche « album: » de Deezer ; refus quand plusieurs artistes) ont été
 /// remises à chercher.
-const RULES_STEP: &str = "bo:regles-3";
+const RULES_STEP: &str = "bo:regles-4";
 
 /// Mots qui signalent une mention de BO dans un titre d'album.
 const MARKERS: &[&str] = &[
@@ -128,6 +129,10 @@ pub fn build(ctx: &mut Ctx) -> Res {
         println!("BO : œuvres sans BO remises à chercher (recherche Deezer corrigée).");
     }
     let genre = films_genre()?;
+    println!(
+        "BO : une demande à Deezer toutes les {:.2} s (limite publiée de Deezer).",
+        http::current_interval("api.deezer.com").as_secs_f64()
+    );
     for (works, theme) in KINDS {
         let (all, titles) = works_of(ctx, works)?;
         let todo: Vec<&Work> = all
@@ -165,8 +170,6 @@ struct Stats {
     found: usize,
     /// Œuvres : aucun album à ce titre.
     no_title: usize,
-    /// Œuvres : albums de plusieurs artistes.
-    ambiguous: usize,
     /// Œuvres : albums au bon titre, tous refusés.
     refused: usize,
     /// Albums refusés : genre, année, sans extrait.
@@ -178,13 +181,11 @@ struct Stats {
 impl Stats {
     fn line(&self) -> String {
         format!(
-            "{} trouvées — sans BO : aucun album à ce titre {}, albums refusés {}, \
-             plusieurs artistes {} — albums refusés : \
+            "{} trouvées — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
              genre {}, année {}, sans extrait {}",
             self.found,
             self.no_title,
             self.refused,
-            self.ambiguous,
             self.genre,
             self.year,
             self.preview
@@ -380,18 +381,16 @@ fn search(
             ));
         }
     }
-    let Some(first) = kept.first() else {
+    if kept.is_empty() {
         stats.refused += 1;
         return Ok(None);
-    };
-    // Candidats d'artistes différents : on ne choisit pas.
-    let artist = normalize(&first.2);
-    if kept.iter().any(|a| normalize(&a.2) != artist) {
-        stats.ambiguous += 1;
-        return Ok(None);
     }
-    // Éditions d'un même album : la plus ancienne.
-    kept.sort_by(|a, b| a.3.cmp(&b.3));
+    // Plusieurs BO (compositeur, chansons, éditions) : l'année la plus proche
+    // de l'œuvre, puis la plus ancienne.
+    kept.sort_by_key(|a| {
+        let year: i32 = a.3.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+        ((year - work.year).abs(), a.3.clone())
+    });
     stats.found += 1;
     Ok(kept.into_iter().next())
 }
