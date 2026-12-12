@@ -44,8 +44,9 @@ const PLANCHER: f64 = 1000.0;
 /// Étape marquée quand les BO de l'ancienne méthode ont été effacées.
 const METHOD_STEP: &str = "bo:methode-deezer";
 /// Étape marquée quand les œuvres restées sans BO avec les premières règles
-/// (année exigée même sans remake) ont été remises à chercher.
-const RULES_STEP: &str = "bo:regles-2";
+/// (recherche « album: » de Deezer, qui ne trouve pas les BO) ont été
+/// remises à chercher.
+const RULES_STEP: &str = "bo:regles-3";
 
 /// Mots qui signalent une mention de BO dans un titre d'album.
 const MARKERS: &[&str] = &[
@@ -71,6 +72,14 @@ const MARKERS: &[&str] = &[
     "game",
     "video game",
     "jeu video",
+    // Éditions d'un même album.
+    "edition",
+    "deluxe",
+    "expanded",
+    "remastered",
+    "remaster",
+    "anniversary",
+    "complete",
 ];
 
 pub fn check() -> Result<(), String> {
@@ -116,7 +125,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
                 .map_err(|e| e.to_string())?;
         }
         ctx.db.mark(RULES_STEP)?;
-        println!("BO : œuvres sans BO remises à chercher (règle de l'année corrigée).");
+        println!("BO : œuvres sans BO remises à chercher (recherche Deezer corrigée).");
     }
     let genre = films_genre()?;
     for (works, theme) in KINDS {
@@ -307,7 +316,10 @@ fn search(
         stats.no_title += 1;
         return Ok(None);
     }
-    let query = encode(&format!("album:\"{}\"", work.title));
+    // Recherche simple par titre : le filtre « album:"…" » de Deezer ne
+    // renvoie pas les BO (vérifié : Interstellar → 14 albums sans rapport ;
+    // recherche simple → la BO de Hans Zimmer).
+    let query = encode(&work.title);
     let found = deezer(&format!("{API}/search/album?q={query}&limit=100"))?;
     let albums = found["data"].as_array().cloned().unwrap_or_default();
     let matching: Vec<&Value> = albums
@@ -323,6 +335,12 @@ fn search(
         let Some(id) = album["id"].as_i64() else {
             continue;
         };
+        // Le genre est déjà dans la réponse de recherche : pas de demande
+        // inutile pour un album d'un autre genre.
+        if album["genre_id"].as_i64() != Some(genre) {
+            stats.genre += 1;
+            continue;
+        }
         let detail = deezer(&format!("{API}/album/{id}"))?;
         let date = detail["release_date"]
             .as_str()
@@ -504,6 +522,14 @@ mod tests {
                 "stranger things",
             ),
             ("The Last of Us (Video Game Soundtrack)", "the last of us"),
+            (
+                "Interstellar (Original Motion Picture Soundtrack) (Expanded Edition)",
+                "interstellar",
+            ),
+            (
+                "Interstellar Tribute (Piano Collection)",
+                "interstellar tribute piano collection",
+            ),
             ("Up (Live)", "up live"),
         ] {
             assert_eq!(normalize(&strip_markers(album)), title, "{album}");
@@ -512,6 +538,6 @@ mod tests {
 
     #[test]
     fn adresse_encodee() {
-        assert_eq!(encode("album:\"Up\""), "album%3A%22Up%22");
+        assert_eq!(encode("Le Fabuleux Destin"), "Le%20Fabuleux%20Destin");
     }
 }

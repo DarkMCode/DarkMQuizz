@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 
 pub struct Db {
     conn: Connection,
@@ -173,6 +173,144 @@ impl Db {
             )
             .map(|_| ())
             .map_err(err)
+    }
+
+    /// Rejoue l'avancement des lancements interrompus (annulés), dans
+    /// l'ordre : fichiers `<numéro du lancement>.db` du dossier `dir`, posés
+    /// par le fichier de lancement après la reprise de la dernière copie
+    /// complète. Chaque fichier est supprimé une fois rejoué.
+    pub fn replay_progress(&mut self, dir: &Path) -> Result<(), String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        let mut files: Vec<(u64, std::path::PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "db"))
+            .filter_map(|p| {
+                let run = p.file_stem()?.to_str()?.parse().ok()?;
+                Some((run, p))
+            })
+            .collect();
+        files.sort();
+        for (run, file) in files {
+            self.conn
+                .execute(
+                    "ATTACH DATABASE ?1 AS rejeu",
+                    [file.to_string_lossy().as_ref()],
+                )
+                .map_err(err)?;
+            let mut last = 0i64;
+            let mut count = 0usize;
+            self.conn.execute_batch("BEGIN").map_err(err)?;
+            loop {
+                let chunk: Vec<(i64, String)> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare(
+                            "SELECT n, sql FROM rejeu.changes WHERE n > ?1 ORDER BY n LIMIT 10000",
+                        )
+                        .map_err(err)?;
+                    let rows = stmt
+                        .query_map([last], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(err)?;
+                    rows.collect::<Result<_, _>>().map_err(err)?
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                for (n, sql) in &chunk {
+                    self.conn
+                        .execute_batch(sql)
+                        .map_err(|e| format!("reprise du lancement {run}, changement {n} : {e}"))?;
+                    last = *n;
+                    count += 1;
+                }
+            }
+            self.conn.execute_batch("COMMIT").map_err(err)?;
+            self.conn
+                .execute_batch("DETACH DATABASE rejeu")
+                .map_err(err)?;
+            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            println!(
+                "Reprise : avancement du lancement interrompu {run} rejoué ({count} changements)."
+            );
+        }
+        let _ = std::fs::remove_dir(dir);
+        Ok(())
+    }
+
+    /// Note chaque changement de la base pendant ce lancement dans `file`
+    /// (table `changes` : instructions SQL qui le refont), pour qu'un
+    /// lancement annulé ne perde rien : le fichier de lancement en envoie une
+    /// copie sur GitHub toutes les 10 minutes. Déclencheurs temporaires : la
+    /// base elle-même n'est pas modifiée.
+    pub fn record_progress(&mut self, file: &Path) -> Result<(), String> {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+        }
+        self.conn
+            .execute(
+                "ATTACH DATABASE ?1 AS avancement",
+                [file.to_string_lossy().as_ref()],
+            )
+            .map_err(err)?;
+        self.conn
+            .execute_batch(
+                "PRAGMA busy_timeout = 30000;
+                 PRAGMA avancement.journal_mode = WAL;
+                 CREATE TABLE avancement.changes (n INTEGER PRIMARY KEY, sql TEXT NOT NULL);",
+            )
+            .map_err(err)?;
+        let tables: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT name FROM main.sqlite_master
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )
+                .map_err(err)?;
+            let rows = stmt.query_map([], |r| r.get(0)).map_err(err)?;
+            rows.collect::<Result<_, _>>().map_err(err)?
+        };
+        for table in tables {
+            let columns: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .map_err(err)?;
+                let rows = stmt.query_map([], |r| r.get(0)).map_err(err)?;
+                rows.collect::<Result<_, _>>().map_err(err)?
+            };
+            let names = columns
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            let values = columns
+                .iter()
+                .map(|c| format!("quote(NEW.\"{c}\")"))
+                .collect::<Vec<_>>()
+                .join(" || ',' || ");
+            let insert = format!(
+                "'INSERT OR REPLACE INTO \"{table}\" (rowid,{names}) VALUES (' || NEW.rowid || ',' || {values} || ')'"
+            );
+            let delete = format!("'DELETE FROM \"{table}\" WHERE rowid = ' || OLD.rowid");
+            self.conn
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER avancement_{table}_ajout AFTER INSERT ON main.\"{table}\"
+                     BEGIN INSERT INTO avancement.changes (sql) VALUES ({insert}); END;
+                     CREATE TEMP TRIGGER avancement_{table}_modif AFTER UPDATE ON main.\"{table}\"
+                     BEGIN
+                         INSERT INTO avancement.changes (sql) VALUES ({delete});
+                         INSERT INTO avancement.changes (sql) VALUES ({insert});
+                     END;
+                     CREATE TEMP TRIGGER avancement_{table}_suppr AFTER DELETE ON main.\"{table}\"
+                     BEGIN INSERT INTO avancement.changes (sql) VALUES ({delete}); END;"
+                ))
+                .map_err(err)?;
+        }
+        Ok(())
     }
 
     /// Marque une étape faite (sans éléments).

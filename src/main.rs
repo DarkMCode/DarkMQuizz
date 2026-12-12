@@ -206,6 +206,29 @@ fn sources() -> Vec<Source> {
     ]
 }
 
+/// Toutes les 10 minutes, copie cohérente de l'avancement de ce lancement
+/// dans `copy` (remplacée d'un coup) : le fichier de lancement l'envoie sur
+/// GitHub. Une erreur est affichée et la copie retentée 10 minutes après.
+fn save_progress_regularly(file: PathBuf, copy: PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(600));
+        let tmp = copy.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let result = rusqlite::Connection::open(&file)
+            .and_then(|c| {
+                c.execute_batch("PRAGMA busy_timeout = 30000")?;
+                c.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
+            })
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::fs::rename(&tmp, &copy).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            let e = format!("avancement non copié (nouvel essai dans 10 minutes) : {e}");
+            println!("  ERREUR : {e}");
+            log(&e);
+        }
+    });
+}
+
 fn run() -> Result<bool, String> {
     let (year, month, date, stamp) = today();
     let path = PathBuf::from("travail").join("base.db");
@@ -213,7 +236,13 @@ fn run() -> Result<bool, String> {
     if let Ok(m) = std::env::var("TEMPS_MAX_MINUTES") {
         println!("Temps maximum pour ce lancement : {m} min (la suite au lancement suivant).");
     }
-    let db = db::Db::open(&path, &stamp)?;
+    let mut db = db::Db::open(&path, &stamp)?;
+    // Avancement des lancements annulés (rien n'est perdu), puis
+    // enregistrement de celui-ci toutes les 10 minutes.
+    let dir = PathBuf::from("travail");
+    db.replay_progress(&dir.join("reprises"))?;
+    db.record_progress(&dir.join("avancement.db"))?;
+    save_progress_regularly(dir.join("avancement.db"), dir.join("avancement-envoi.db"));
     let complete = db.meta("date")?.is_some();
     let mut ctx = Ctx {
         db,
