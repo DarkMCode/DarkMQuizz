@@ -84,6 +84,20 @@ jobs:
             if cat "$dossier"/travail-"$copie".tar.zst.* | zstd -d -q | tar -xf -; then
               rm -rf "$dossier"
               echo "Travail repris (copie du lancement $copie)."
+              # Avancement des lancements interrompus après cette copie :
+              # rejoué par l'outil au démarrage, dans l'ordre.
+              for lancement in $(gh release view base --json assets --jq '.assets[].name' \
+                  | sed -n 's/^avancement-\([0-9]*\)\.db\.zst$/\1/p' | sort -n); do
+                if [ "$lancement" -gt "$copie" ]; then
+                  mkdir -p travail/reprises
+                  gh release download base --dir /mnt/telechargements \
+                    --pattern "avancement-$lancement.db.zst" --clobber
+                  zstd -d -q -f /mnt/telechargements/avancement-"$lancement".db.zst \
+                    -o travail/reprises/"$lancement".db
+                  rm -f /mnt/telechargements/avancement-"$lancement".db.zst
+                  echo "Avancement du lancement interrompu $lancement récupéré."
+                fi
+              done
               exit 0
             fi
             echo "Copie du lancement $copie incomplète : ignorée."
@@ -95,6 +109,11 @@ jobs:
       - name: Compilation (gardée d'un lancement à l'autre)
         uses: Swatinem/rust-cache@v2
 
+      # Pendant la construction, l'outil copie toutes les 10 minutes ce qu'il
+      # a fait depuis le début du lancement (travail/avancement-envoi.db) ;
+      # cette copie est envoyée aussitôt dans la version « base », sous un
+      # seul nom par lancement (remplacé à chaque envoi). Un lancement annulé
+      # ne perd ainsi que 10 minutes au plus.
       - name: Construction de la base
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
@@ -102,7 +121,32 @@ jobs:
           TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
           TEMPS_MAX_MINUTES: "300"
           DOSSIER_TEMP: /mnt/telechargements
-        run: cargo run --release
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          nom=avancement-${{ github.run_id }}.db.zst
+          (
+            envoye=""
+            while true; do
+              sleep 30
+              copie=travail/avancement-envoi.db
+              [ -f "$copie" ] || continue
+              date=$(stat -c %Y "$copie")
+              [ "$date" = "$envoye" ] && continue
+              if zstd -q -f -T0 -3 "$copie" -o /mnt/telechargements/"$nom" \
+                && gh release upload base /mnt/telechargements/"$nom" --clobber > /dev/null; then
+                envoye=$date
+                echo "  [avancement] enregistré sur GitHub"
+              else
+                echo "  ERREUR : avancement non envoyé sur GitHub (nouvel essai dans 30 s)"
+              fi
+            done
+          ) &
+          envoi=$!
+          code=0
+          cargo run --release || code=$?
+          kill "$envoi" 2> /dev/null || true
+          exit "$code"
 
       # Enregistrement permanent de la base en construction dans la version
       # « base ». La nouvelle copie est envoyée en entier avant que les
@@ -118,12 +162,18 @@ jobs:
           nom=travail-${{ github.run_id }}
           dossier=/mnt/telechargements/sauvegarde
           rm -rf "$dossier" && mkdir -p "$dossier"
-          tar -cf - travail | zstd -T0 -3 -q | split -b 1900M -d -a 3 - "$dossier/$nom.tar.zst."
+          tar --exclude='travail/avancement*' --exclude='travail/reprises' -cf - travail \
+            | zstd -T0 -3 -q | split -b 1900M -d -a 3 - "$dossier/$nom.tar.zst."
           gh release view base > /dev/null 2>&1 || \
             gh release create base --title "Base de notoriété" \
               --notes "Base de notoriété du jeu DarkMQuizz, mise à jour automatiquement. notoriete.db.gz : la base (publiée à chaque lancement) ; ajouts-*.json.gz : ce qui a changé à chaque mise à jour ; travail-* : la base en construction (pour l'outil)."
           gh release upload base "$dossier"/$nom.tar.zst.* --clobber
           for ancien in $(gh release view base --json assets --jq '.assets[].name' | grep '^travail-' | grep -v "^$nom\.tar\.zst\."); do
+            gh release delete-asset base "$ancien" --yes
+          done
+          # La copie complète contient tout : l'avancement des lancements
+          # (interrompus ou celui-ci) n'est plus utile.
+          for ancien in $(gh release view base --json assets --jq '.assets[].name' | grep '^avancement-'); do
             gh release delete-asset base "$ancien" --yes
           done
           rm -rf "$dossier"
