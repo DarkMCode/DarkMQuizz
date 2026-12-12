@@ -73,6 +73,8 @@ fn base_interval(host: &str) -> Duration {
         "api.igdb.com" => 300,
         "api.deezer.com" => 130,
         "api.inaturalist.org" => 1100,
+        // Limite officielle : une demande par seconde.
+        "musicbrainz.org" => 1100,
         "pokeapi.co" => 100,
         "query.wikidata.org" | "query-next.wikidata.org" => 200,
         _ => 1000,
@@ -82,6 +84,15 @@ fn base_interval(host: &str) -> Duration {
 
 /// Plus grand écart possible entre deux demandes à un même site.
 const MAX_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Plus grand écart pour un site : MusicBrainz peut demander plus lent.
+fn max_interval(host: &str) -> Duration {
+    if host == "musicbrainz.org" {
+        Duration::from_secs(4)
+    } else {
+        MAX_INTERVAL
+    }
+}
 
 /// Rythmes appris, gardés d'un lancement à l'autre avec le travail.
 fn rhythms_path() -> std::path::PathBuf {
@@ -128,7 +139,7 @@ fn slow_down(host: &str) {
         .copied()
         .unwrap_or_else(|| base_interval(host))
         .max(base_interval(host));
-    let slower = current.mul_f64(1.5).min(MAX_INTERVAL);
+    let slower = current.mul_f64(1.5).min(max_interval(host));
     if slower == current {
         return;
     }
@@ -279,7 +290,11 @@ pub fn request(
         match outcome {
             Ok(buf) => return Ok(buf),
             Err((retry_after, fail)) => {
-                if matches!(fail, Fail::Status(429, _)) {
+                // « Trop de demandes » : 429 en général ; MusicBrainz répond 503
+                // (« busy ») quand on dépasse sa limite.
+                if matches!(fail, Fail::Status(429, _))
+                    || (site == "musicbrainz.org" && matches!(fail, Fail::Status(503, _)))
+                {
                     slow_down(&site);
                 }
                 let again = match &fail {
