@@ -370,6 +370,17 @@ impl Record {
 
 /// Lit les champs d'une liste d'éléments, par lots (coupés en deux s'ils
 /// prennent trop de temps).
+/// Fiches que Wikidata n'a pas pu lire pendant ce lancement (à redemander).
+static UNREADABLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Les fiches illisibles notées depuis le dernier appel (et les oublie).
+pub fn take_unreadable() -> Vec<u32> {
+    UNREADABLE
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default()
+}
+
 pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
     // Un champ par demande : plusieurs champs à valeurs multiples dans une
     // même demande se multiplient entre eux (30 noms × 15 familles × 3
@@ -434,6 +445,9 @@ fn fetch_fields(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
                 );
                 println!("  ERREUR : {e}");
                 crate::log(&e);
+                if let Ok(mut list) = UNREADABLE.lock() {
+                    list.push(part[0]);
+                }
             }
         }
     }

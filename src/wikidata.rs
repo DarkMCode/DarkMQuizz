@@ -22,11 +22,11 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    Ctx, Res, Stop,
     db::Item,
     geo::{commons, views_of},
     time_left, views,
     wd::{self, Field, Kind, Record},
+    Ctx, Res, Stop,
 };
 
 /// Domaines des célébrités (les mêmes que le jeu) : métiers racines Wikidata,
@@ -883,22 +883,6 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
     (items, refs)
 }
 
-/// Fiches notées « trop longue à lire » dans le journal des erreurs.
-fn skipped_in_journal() -> Vec<u32> {
-    let text = std::fs::read_to_string("journal/erreurs.log").unwrap_or_default();
-    text.lines()
-        .filter(|l| l.contains("trop longue à lire"))
-        .filter_map(|l| {
-            let start = l.find("fiche Q")? + "fiche Q".len();
-            let digits: String = l[start..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            digits.parse().ok()
-        })
-        .collect()
-}
-
 /// Une propriété, un seul pas, pour des éléments donnés : élément → valeurs.
 /// Une demande refusée comme trop longue est coupée en deux ; un seul
 /// élément refusé est signalé et compté sans valeur, sans arrêter le thème.
@@ -994,9 +978,6 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
     // Rien n'est laissé : les fiches que Wikidata n'a pas pu envoyer au
     // lancement précédent sont redemandées.
     ctx.db.retry_candidates(theme)?;
-    // Et celles que les anciennes versions avaient laissées de côté (notées
-    // dans le journal des erreurs).
-    ctx.db.retry_qids(theme, &skipped_in_journal())?;
     let total = ctx.db.count_candidates(theme, false)?;
     let pending = ctx.db.count_candidates(theme, true)?;
     if pending == 0 {
@@ -1039,15 +1020,17 @@ fn details(ctx: &mut Ctx, theme: &'static str, d: &Detail, names: &mut Names) ->
         }
         names.get(ctx, &refs)?;
         ctx.db.save_candidates(theme, &batch, &items)?;
-        // Fiches que Wikidata n'a pas pu envoyer : à refaire au lancement
-        // suivant (jamais comptées comme faites).
-        let read: HashSet<u32> = records.iter().map(|r| r.qid).collect();
-        let missing: Vec<u32> = batch
+        // Seules les fiches que Wikidata n'a pas pu lire (erreur signalée)
+        // sont à refaire au lancement suivant. Une fiche absente d'une
+        // réponse complète n'a rien à donner (supprimée, fusionnée ou sans
+        // ces données) : elle est faite, sans élément.
+        let unreadable: HashSet<u32> = wd::take_unreadable().into_iter().collect();
+        let failed: Vec<u32> = batch
             .iter()
             .copied()
-            .filter(|q| !read.contains(q))
+            .filter(|q| unreadable.contains(q))
             .collect();
-        ctx.db.skip_candidates(theme, &missing)?;
+        ctx.db.skip_candidates(theme, &failed)?;
         batches += 1;
         // Une ligne toutes les 2 000 fiches environ.
         if batches % (2000 / size as u64).max(1) == 1 {
