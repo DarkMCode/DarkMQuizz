@@ -928,7 +928,11 @@ fn one_step(items: &[u32], property: &str) -> Result<HashMap<u32, Vec<u32>>, Str
                 stack.push(b);
             }
             None => {
-                let e = format!("Wikidata : {property} de Q{} trop long à lire", part[0]);
+                let e = format!(
+                    "Wikidata : {property} de Q{} trop long à lire ({})",
+                    part[0],
+                    wd::last_refusal()
+                );
                 println!("  ERREUR : {e}");
                 crate::log(&e);
             }

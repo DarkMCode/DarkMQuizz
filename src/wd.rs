@@ -27,6 +27,20 @@ PREFIX hint: <http://www.bigdata.com/queryHints#>
 ";
 
 /// Résultat d'une demande : `None` si elle a pris trop de temps (à découper).
+/// Réponse exacte de Wikidata au dernier refus (pour les messages d'erreur).
+static LAST_REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// La réponse exacte de Wikidata au dernier refus.
+pub fn last_refusal() -> String {
+    LAST_REFUSAL.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn refused(reason: String) {
+    if let Ok(mut last) = LAST_REFUSAL.lock() {
+        *last = reason.chars().take(300).collect();
+    }
+}
+
 pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     let full = format!("{PREFIXES}{sparql}");
     let form = [("query", full.as_str()), ("format", "json")];
@@ -47,6 +61,7 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
                 || (code == 504 && msg.contains("backend_timeout"))
                 || too_long(&msg) =>
         {
+            refused(format!("erreur {code} : {msg}"));
             return Ok(None);
         }
         Err(f) => return Err(f.text(ENDPOINT)),
@@ -54,7 +69,10 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
     let json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(j) => j,
         // Une réponse coupée (temps dépassé au milieu de l'envoi).
-        Err(_) => return Ok(None),
+        Err(e) => {
+            refused(format!("réponse coupée ({e})"));
+            return Ok(None);
+        }
     };
     let rows = json["results"]["bindings"]
         .as_array()
@@ -357,11 +375,6 @@ pub fn fetch(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
     // même demande se multiplient entre eux (30 noms × 15 familles × 3
     // continents = 1 350 lignes pour une seule fiche) et dépassent le temps
     // permis par Wikidata. Séparés, chacun reste petit.
-    // Une seule fiche : toutes ses informations en une demande (elle reste
-    // petite).
-    if qids.len() == 1 {
-        return fetch_fields(qids, fields);
-    }
     let mut merged: HashMap<u32, Record> = HashMap::new();
     let mut order: Vec<u32> = Vec::new();
     for field in fields {
@@ -415,8 +428,9 @@ fn fetch_fields(qids: &[u32], fields: &[Field]) -> Result<Vec<Record>, String> {
             // pour ne pas bloquer toutes les autres.
             None => {
                 let e = format!(
-                    "Wikidata : fiche Q{} trop longue à lire, redemandée au lancement suivant",
-                    part[0]
+                    "Wikidata : fiche Q{} trop longue à lire, redemandée au lancement suivant ({})",
+                    part[0],
+                    last_refusal()
                 );
                 println!("  ERREUR : {e}");
                 crate::log(&e);

@@ -88,52 +88,146 @@ pub fn build(ctx: &mut Ctx) -> Res {
         // Celles dont Wikidata donne l'album Deezer d'abord (immédiates).
         todo.sort_by_key(|(_, _, dz)| dz.is_none());
         println!("BO ({works}) : {} à chercher", todo.len());
+        let total = todo.len();
+        let mut done_count = 0usize;
         let mut found = 0usize;
-        for (n, (ext, rg, dz)) in todo.iter().enumerate() {
+        // 1. Album Deezer donné par Wikidata : une seule vérification Deezer.
+        let mut by_barcode: Vec<(String, String, bool)> = Vec::new();
+        for (ext, rg, dz) in &todo {
+            if dz.is_none() {
+                by_barcode.push((ext.clone(), rg.clone(), false));
+                continue;
+            }
             time_left()?;
-            // Une BO illisible (album supprimé, réponse erronée…) : signalée,
-            // redemandée au lancement suivant, sans arrêter les autres.
-            let found_album = match direct(dz.as_deref()).and_then(|d| match d {
-                Some(a) => Ok(Some(a)),
-                None => album(rg),
-            }) {
-                Ok(a) => a,
+            match direct(dz.as_deref()) {
+                Ok(Some(a)) => {
+                    found += 1;
+                    save(ctx, theme, ext, rg, Some(a), true)?;
+                    done_count += 1;
+                }
+                Ok(None) => by_barcode.push((ext.clone(), rg.clone(), true)),
+                Err(e) => report(&format!("BO {works} {ext} : {e}")),
+            }
+        }
+        // 2. Les autres : codes-barres demandés à MusicBrainz par lots de 25
+        // BO (une demande par lot au lieu d'une par BO), puis album Deezer
+        // par code-barres.
+        for chunk in by_barcode.chunks(BATCH) {
+            time_left()?;
+            let ids: Vec<&str> = chunk.iter().map(|(_, rg, _)| rg.as_str()).collect();
+            let barcodes = match barcodes_of(&ids) {
+                Ok(b) => b,
                 Err(e) => {
-                    let e = format!("BO {works} {ext} : {e}");
-                    println!("  ERREUR : {e}");
-                    crate::log(&e);
+                    // Lot illisible : redemandé au lancement suivant.
+                    report(&format!("BO {works} (lot de {}) : {e}", ids.len()));
                     continue;
                 }
             };
-            let items = match found_album {
-                Some((deezer, title, barcode)) => {
-                    found += 1;
-                    vec![Item {
-                        theme,
-                        subset: "tous".to_owned(),
-                        id: ext.clone(),
-                        name: title,
-                        notoriety: 0,
-                        link: deezer,
-                        data: json!({ "musicbrainz": rg, "code_barres": barcode }).to_string(),
-                    }]
+            for (ext, rg, had_deezer) in chunk {
+                let list = barcodes.get(rg).cloned().unwrap_or_default();
+                match by_barcodes(&list) {
+                    Ok(a) => {
+                        if a.is_some() {
+                            found += 1;
+                        }
+                        save(ctx, theme, ext, rg, a, *had_deezer)?;
+                        done_count += 1;
+                    }
+                    Err(e) => report(&format!("BO {works} {ext} : {e}")),
                 }
-                None => Vec::new(),
-            };
-            ctx.db.save_step(&format!("bo:{theme}:{ext}"), &items)?;
-            if dz.is_some() {
-                ctx.db.mark(&format!("bo-deezer:{theme}:{ext}"))?;
-            }
-            if (n + 1) % 100 == 0 {
-                println!(
-                    "  [BO {works}] {} / {} — {found} trouvées",
-                    n + 1,
-                    todo.len()
-                );
+                if done_count % 100 == 0 && done_count > 0 {
+                    println!("  [BO {works}] {done_count} / {total} — {found} trouvées");
+                }
             }
         }
+        println!("  [BO {works}] {done_count} / {total} — {found} trouvées");
     }
     Ok(())
+}
+
+/// Erreur signalée (journal et journal des erreurs), sans arrêter l'étape.
+fn report(e: &str) {
+    println!("  ERREUR : {e}");
+    crate::log(e);
+}
+
+/// Enregistre le résultat d'une œuvre (avec ou sans BO) : elle n'est plus
+/// cherchée aux lancements suivants.
+fn save(
+    ctx: &mut Ctx,
+    theme: &'static str,
+    ext: &str,
+    rg: &str,
+    album: Option<(String, String, String)>,
+    had_deezer: bool,
+) -> Res {
+    let items = match album {
+        Some((deezer, title, barcode)) => vec![Item {
+            theme,
+            subset: "tous".to_owned(),
+            id: ext.to_owned(),
+            name: title,
+            notoriety: 0,
+            link: deezer,
+            data: json!({ "musicbrainz": rg, "code_barres": barcode }).to_string(),
+        }],
+        None => Vec::new(),
+    };
+    ctx.db.save_step(&format!("bo:{theme}:{ext}"), &items)?;
+    if had_deezer {
+        ctx.db.mark(&format!("bo-deezer:{theme}:{ext}"))?;
+    }
+    Ok(())
+}
+
+/// Encode un texte pour une adresse web.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// BO par demande à MusicBrainz.
+const BATCH: usize = 25;
+
+/// Codes-barres des sorties de plusieurs groupes de sorties MusicBrainz, en
+/// une recherche (pages de 100 sorties) : groupe → codes-barres.
+fn barcodes_of(groups: &[&str]) -> Result<HashMap<String, Vec<String>>, String> {
+    let query = format!("rgid:({})", groups.join(" OR "));
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut offset = 0u64;
+    loop {
+        let url = format!(
+            "https://musicbrainz.org/ws/2/release?query={}&fmt=json&limit=100&offset={offset}",
+            encode(&query)
+        );
+        let page = http::get_json(&url, &[])?;
+        let releases = page["releases"].as_array().cloned().unwrap_or_default();
+        for r in &releases {
+            let (Some(group), Some(barcode)) =
+                (r["release-group"]["id"].as_str(), r["barcode"].as_str())
+            else {
+                continue;
+            };
+            let barcode = barcode.trim();
+            if !barcode.is_empty() && barcode.chars().all(|c| c.is_ascii_digit()) {
+                let list = out.entry(group.to_owned()).or_default();
+                if !list.iter().any(|b| b == barcode) {
+                    list.push(barcode.to_owned());
+                }
+            }
+        }
+        offset += releases.len() as u64;
+        let count = page["count"].as_u64().unwrap_or(0);
+        if releases.is_empty() || offset >= count {
+            return Ok(out);
+        }
+    }
 }
 
 /// Jeux de la base : nom court IGDB → identifiant IGDB.
@@ -173,25 +267,10 @@ fn direct(deezer: Option<&str>) -> Result<Option<(String, String, String)>, Stri
     Ok(Some((id.to_owned(), title, barcode)))
 }
 
-/// L'album Deezer d'une BO (groupe de sorties MusicBrainz) : (numéro Deezer,
-/// titre, code-barres), s'il a des extraits.
-fn album(release_group: &str) -> Result<Option<(String, String, String)>, String> {
-    let releases = http::get_json(
-        &format!(
-            "https://musicbrainz.org/ws/2/release?release-group={release_group}&fmt=json&limit=25"
-        ),
-        &[],
-    )?;
-    let mut barcodes: Vec<String> = releases["releases"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["barcode"].as_str())
-        .map(|b| b.trim().to_owned())
-        .filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()))
-        .collect();
-    barcodes.dedup();
-    for barcode in barcodes.into_iter().take(BARCODES) {
+/// L'album Deezer d'une BO d'après ses codes-barres : (numéro Deezer, titre,
+/// code-barres), s'il a des extraits.
+fn by_barcodes(barcodes: &[String]) -> Result<Option<(String, String, String)>, String> {
+    for barcode in barcodes.iter().take(BARCODES) {
         let album = http::get_json(&format!("https://api.deezer.com/album/upc:{barcode}"), &[])?;
         if !album["error"].is_null() {
             continue;
@@ -203,7 +282,7 @@ fn album(release_group: &str) -> Result<Option<(String, String, String)>, String
             .any(|t| t["preview"].as_str().is_some_and(|p| !p.is_empty()));
         if let (true, Some(id)) = (playable, album["id"].as_u64()) {
             let title = album["title"].as_str().unwrap_or_default().to_owned();
-            return Ok(Some((id.to_string(), title, barcode)));
+            return Ok(Some((id.to_string(), title, barcode.clone())));
         }
     }
     Ok(None)
