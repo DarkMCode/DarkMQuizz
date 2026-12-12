@@ -7,7 +7,7 @@
 
 use serde_json::json;
 
-use crate::{db::Item, http, time_left, Ctx, Res};
+use crate::{Ctx, Res, db::Item, http, time_left};
 
 const API: &str = "https://api.themoviedb.org/3";
 /// TMDB ne donne pas plus de 500 pages (10 000 œuvres) par recherche.
@@ -170,6 +170,7 @@ fn period(ctx: &mut Ctx, kind: Kind, genre: u64, from: &str, to: &str, label: &s
 
 pub fn build(ctx: &mut Ctx, kind: Kind) -> Res {
     let theme = kind.theme();
+    let mut work = false;
     for genre in kind.genres() {
         for year in FIRST_YEAR..=ctx.year {
             // Les deux dernières années revues chaque mois, les autres chaque
@@ -184,6 +185,7 @@ pub fn build(ctx: &mut Ctx, kind: Kind) -> Res {
             if ctx.db.done(&year_step)? {
                 continue;
             }
+            work = true;
             let whole = period(
                 ctx,
                 kind,
@@ -201,6 +203,12 @@ pub fn build(ctx: &mut Ctx, kind: Kind) -> Res {
             }
             ctx.db.mark(&year_step)?;
         }
+    }
+    if !work {
+        println!(
+            "Déjà à jour ce mois-ci ({} éléments).",
+            ctx.db.count(theme)?
+        );
     }
     Ok(())
 }
