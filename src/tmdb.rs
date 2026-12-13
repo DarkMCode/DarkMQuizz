@@ -7,7 +7,7 @@
 
 use serde_json::json;
 
-use crate::{Ctx, Res, db::Item, http, time_left};
+use crate::{db::Item, http, time_left, Ctx, Res};
 
 const API: &str = "https://api.themoviedb.org/3";
 /// TMDB ne donne pas plus de 500 pages (10 000 œuvres) par recherche.
@@ -55,7 +55,7 @@ impl Kind {
     }
 }
 
-fn key() -> Result<String, String> {
+pub(crate) fn key() -> Result<String, String> {
     std::env::var("TMDB_API_KEY")
         .ok()
         .filter(|k| !k.trim().is_empty())

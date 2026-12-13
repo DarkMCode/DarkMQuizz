@@ -2,19 +2,22 @@
 //! assez connu de la base, l'album Deezer de sa BO, trouvé une fois pour
 //! toutes ; le jeu n'a plus qu'à lire un extrait.
 //!
-//! Une seule méthode, Deezer, pour toutes les BO. Un album n'est retenu que
-//! si toutes ces règles sont vraies :
-//! 1. il est classé dans le genre « Films/Jeux vidéo » de Deezer, ou son
-//!    titre se déclare lui-même BO (« Original Motion Picture Soundtrack »,
-//!    « Bande originale du film »…) : Deezer range des BO en Pop, Rock… ;
+//! Une seule méthode, Deezer, pour toutes les BO, par deux chemins : le titre
+//! de l'œuvre, et le titre avec son compositeur (TMDB pour les films et les
+//! séries, Wikidata pour les jeux). Un album n'est retenu que si toutes ces
+//! règles sont vraies :
+//! 1. il est signé du compositeur de l'œuvre, ou classé dans le genre
+//!    « Films/Jeux vidéo » de Deezer, ou son titre se déclare lui-même BO
+//!    (« Original Motion Picture Soundtrack », « Bande originale du film »…) :
+//!    Deezer range des BO dans tous les genres ;
 //! 2. son titre, sans les mentions habituelles (BO, éditions), est exactement
 //!    le titre original de l'œuvre ;
 //! 3. il n'est pas sorti avant l'œuvre (à un an près) ; si plusieurs œuvres de
 //!    la base ont ce titre (remakes…), il est sorti la même année qu'elle, à
 //!    un an près (les BO sont souvent rééditées : date de Deezer plus tardive) ;
 //! 4. il a au moins un extrait.
-//! Les candidats sont vérifiés du plus probable au moins probable (genre
-//! Films et mention de BO d'abord) ; le premier qui passe est gardé : toutes
+//! Les candidats sont vérifiés du plus probable au moins probable (signé du
+//! compositeur, puis genre Films avec mention de BO…) ; le premier qui passe est gardé : toutes
 //! les éditions et versions (compositeur, chansons) sont des BO de l'œuvre.
 //! Plusieurs œuvres sont cherchées à la fois, sous la limite de Deezer.
 //!
@@ -29,7 +32,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{db::Item, http, time_left, Ctx, Res};
+use crate::{db::Item, http, time_left, wd, Ctx, Res};
 
 const API: &str = "https://api.deezer.com";
 
@@ -48,8 +51,9 @@ const PLANCHER: f64 = 1000.0;
 const METHOD_STEP: &str = "bo:methode-deezer";
 /// Étape marquée quand les œuvres restées sans BO avec les premières règles
 /// (recherche « album: » de Deezer, refus quand plusieurs artistes, BO
-/// rangées par Deezer hors du genre Films) ont été remises à chercher.
-const RULES_STEP: &str = "bo:regles-5";
+/// rangées par Deezer hors du genre Films, compositeur) ont été remises à
+/// chercher.
+const RULES_STEP: &str = "bo:regles-6";
 
 /// Œuvres cherchées en même temps (les demandes restent sous la limite de
 /// Deezer, réglée dans `http`).
@@ -114,6 +118,9 @@ struct Work {
     id: String,
     title: String,
     year: i32,
+    /// Jeux : identifiant IGDB textuel (« grand-theft-auto-v »), relié au
+    /// compositeur par Wikidata.
+    slug: String,
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
@@ -162,7 +169,12 @@ pub fn build(ctx: &mut Ctx) -> Res {
             .filter(|w| !ctx.db.done(&step(theme, &w.id)).unwrap_or(false))
             .collect();
         println!("BO ({works}) : {} à chercher", todo.len());
-        search_all(ctx, genre, works, theme, &todo, &titles)?;
+        let games = if *works == "jeux" && !todo.is_empty() {
+            game_composers()?
+        } else {
+            HashMap::new()
+        };
+        search_all(ctx, genre, works, theme, &todo, &titles, &games)?;
     }
     Ok(())
 }
@@ -176,6 +188,7 @@ fn search_all(
     theme: &'static str,
     todo: &[&Work],
     titles: &HashMap<String, u32>,
+    games: &HashMap<String, Vec<String>>,
 ) -> Res {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -200,7 +213,8 @@ fn search_all(
                     break;
                 };
                 let same = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
-                let result = search(genre, work, same);
+                let result = composers(works, work, games)
+                    .and_then(|names| search(genre, work, same, &names));
                 if send.send((*work, result)).is_err() {
                     break;
                 }
@@ -243,6 +257,8 @@ fn search_all(
 #[derive(Default)]
 struct Stats {
     found: usize,
+    /// Dont trouvées grâce au compositeur.
+    by_composer: usize,
     /// Œuvres : aucun album à ce titre.
     no_title: usize,
     /// Œuvres : albums au bon titre, tous refusés.
@@ -256,6 +272,7 @@ struct Stats {
 impl Stats {
     fn add(&mut self, o: &Stats) {
         self.found += o.found;
+        self.by_composer += o.by_composer;
         self.no_title += o.no_title;
         self.refused += o.refused;
         self.genre += o.genre;
@@ -265,9 +282,10 @@ impl Stats {
 
     fn line(&self) -> String {
         format!(
-            "{} trouvées — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
+            "{} trouvées (dont {} par le compositeur) — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
              genre (sans mention de BO) {}, année {}, sans extrait {}",
             self.found,
+            self.by_composer,
             self.no_title,
             self.refused,
             self.genre,
@@ -327,7 +345,16 @@ fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u3
             continue;
         };
         max = max.max(notoriety);
-        all.push((Work { id, title, year }, notoriety));
+        let slug = data["slug"].as_str().unwrap_or_default().to_owned();
+        all.push((
+            Work {
+                id,
+                title,
+                year,
+                slug,
+            },
+            notoriety,
+        ));
     }
     let mut titles: HashMap<String, u32> = HashMap::new();
     for (w, _) in &all {
@@ -390,53 +417,62 @@ type Album = (i64, String, String, String);
 
 /// La BO d'une œuvre selon les règles du module, ou `None`, avec les
 /// comptes de cette recherche. `same_title` : nombre d'œuvres de la base qui
-/// ont ce titre (elle comprise).
-fn search(genre: i64, work: &Work, same_title: u32) -> Result<(Option<Album>, Stats), String> {
+/// ont ce titre (elle comprise) ; `composers` : ses compositeurs.
+fn search(
+    genre: i64,
+    work: &Work,
+    same_title: u32,
+    composers: &[String],
+) -> Result<(Option<Album>, Stats), String> {
     let mut stats = Stats::default();
     let wanted = normalize(&work.title);
     if wanted.is_empty() {
         stats.no_title += 1;
         return Ok((None, stats));
     }
-    // Recherche simple par titre : le filtre « album:"…" » de Deezer ne
-    // renvoie pas les BO (vérifié : Interstellar → 14 albums sans rapport ;
-    // recherche simple → la BO de Hans Zimmer).
-    let query = encode(&work.title);
-    let found = deezer(&format!("{API}/search/album?q={query}&limit=100"))?;
-    let albums = found["data"].as_array().cloned().unwrap_or_default();
-    // Albums au titre de l'œuvre, du plus probable au moins probable : genre
-    // Films avec mention de BO, genre Films, autre genre avec mention de BO.
-    // Autre genre sans mention de BO : refusé (album sans rapport).
+    let composers: Vec<String> = composers
+        .iter()
+        .map(|c| normalize(c))
+        .filter(|c| !c.is_empty())
+        .collect();
+    // 1er chemin : le titre seul (le filtre « album:"…" » de Deezer ne
+    // renvoie pas les BO : vérifié sur Interstellar).
     let mut candidates: Vec<(u8, i64)> = Vec::new();
     let mut same_name = false;
-    for album in &albums {
-        let title = album["title"].as_str().unwrap_or_default();
-        if normalize(&strip_markers(title)) != wanted {
-            continue;
+    collect(
+        &format!("{API}/search/album?q={}&limit=100", encode(&work.title)),
+        genre,
+        &wanted,
+        &composers,
+        &mut candidates,
+        &mut same_name,
+        &mut stats,
+    )?;
+    // 2e chemin : le titre avec chaque compositeur, si le premier n'a pas
+    // trouvé d'album signé de lui.
+    if !candidates.iter().any(|(rank, _)| *rank == 0) {
+        for composer in composers.iter().take(2) {
+            collect(
+                &format!(
+                    "{API}/search/album?q={}&limit=50",
+                    encode(&format!("{} {composer}", work.title))
+                ),
+                genre,
+                &wanted,
+                &composers,
+                &mut candidates,
+                &mut same_name,
+                &mut stats,
+            )?;
         }
-        same_name = true;
-        let Some(id) = album["id"].as_i64() else {
-            continue;
-        };
-        let films = album["genre_id"].as_i64() == Some(genre);
-        let declared = declares_soundtrack(title);
-        let rank = match (films, declared) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => {
-                stats.genre += 1;
-                continue;
-            }
-        };
-        candidates.push((rank, id));
     }
     if !same_name {
         stats.no_title += 1;
         return Ok((None, stats));
     }
     candidates.sort();
-    for (_, id) in candidates {
+    candidates.dedup_by_key(|(_, id)| *id);
+    for (rank, id) in candidates {
         let detail = deezer(&format!("{API}/album/{id}"))?;
         let date = detail["release_date"]
             .as_str()
@@ -460,6 +496,9 @@ fn search(genre: i64, work: &Work, same_title: u32) -> Result<(Option<Album>, St
             stats.preview += 1;
         } else {
             stats.found += 1;
+            if rank == 0 {
+                stats.by_composer += 1;
+            }
             let album = (
                 id,
                 detail["title"].as_str().unwrap_or_default().to_owned(),
@@ -474,6 +513,125 @@ fn search(genre: i64, work: &Work, same_title: u32) -> Result<(Option<Album>, St
     }
     stats.refused += 1;
     Ok((None, stats))
+}
+
+/// Les albums d'une recherche Deezer qui portent le titre de l'œuvre, avec
+/// leur rang : 0 signé du compositeur, 1 genre Films avec mention de BO,
+/// 2 genre Films, 3 autre genre avec mention de BO ; autre genre sans
+/// compositeur ni mention de BO : refusé (album sans rapport).
+fn collect(
+    url: &str,
+    genre: i64,
+    wanted: &str,
+    composers: &[String],
+    candidates: &mut Vec<(u8, i64)>,
+    same_name: &mut bool,
+    stats: &mut Stats,
+) -> Result<(), String> {
+    let found = deezer(url)?;
+    for album in found["data"].as_array().into_iter().flatten() {
+        let title = album["title"].as_str().unwrap_or_default();
+        if normalize(&strip_markers(title)) != wanted {
+            continue;
+        }
+        *same_name = true;
+        let Some(id) = album["id"].as_i64() else {
+            continue;
+        };
+        if candidates.iter().any(|(_, known)| *known == id) {
+            continue;
+        }
+        let artist = format!(
+            " {} ",
+            normalize(album["artist"]["name"].as_str().unwrap_or_default())
+        );
+        let by_composer = composers.iter().any(|c| artist.contains(&format!(" {c} ")));
+        let films = album["genre_id"].as_i64() == Some(genre);
+        let declared = declares_soundtrack(title);
+        let rank = if by_composer {
+            0
+        } else {
+            match (films, declared) {
+                (true, true) => 1,
+                (true, false) => 2,
+                (false, true) => 3,
+                (false, false) => {
+                    stats.genre += 1;
+                    continue;
+                }
+            }
+        };
+        candidates.push((rank, id));
+    }
+    Ok(())
+}
+
+/// Compositeurs d'une œuvre : TMDB pour les films et les séries
+/// (« Original Music Composer », sinon « Music »), Wikidata pour les jeux.
+fn composers(
+    works: &str,
+    work: &Work,
+    games: &HashMap<String, Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let url = match works {
+        "films" => format!(
+            "https://api.themoviedb.org/3/movie/{}/credits?api_key={}",
+            work.id,
+            crate::tmdb::key()?
+        ),
+        "series" => format!(
+            "https://api.themoviedb.org/3/tv/{}/aggregate_credits?api_key={}",
+            work.id,
+            crate::tmdb::key()?
+        ),
+        _ => return Ok(games.get(&work.slug).cloned().unwrap_or_default()),
+    };
+    let credits = http::get_json(&url, &[])?;
+    let mut original = Vec::new();
+    let mut music = Vec::new();
+    for person in credits["crew"].as_array().into_iter().flatten() {
+        let name = person["name"].as_str().unwrap_or_default().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        // Films : « job » ; séries : liste « jobs ».
+        let mut jobs: Vec<&str> = person["job"].as_str().into_iter().collect();
+        for job in person["jobs"].as_array().into_iter().flatten() {
+            jobs.extend(job["job"].as_str());
+        }
+        if jobs.contains(&"Original Music Composer") && !original.contains(&name) {
+            original.push(name);
+        } else if jobs.contains(&"Music") && !music.contains(&name) {
+            music.push(name);
+        }
+    }
+    Ok(if original.is_empty() { music } else { original })
+}
+
+/// Compositeurs des jeux selon Wikidata, par identifiant IGDB textuel.
+fn game_composers() -> Result<HashMap<String, Vec<String>>, String> {
+    let rows = wd::query_all(
+        "SELECT ?slug ?nom WHERE {
+           ?jeu wdt:P5794 ?slug ; wdt:P86 ?compositeur .
+           ?compositeur rdfs:label ?nom .
+           FILTER(LANG(?nom) = \"en\")
+         }",
+        "compositeurs des jeux",
+    )?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        if let (Some(slug), Some(name)) = (row.get("slug"), row.get("nom")) {
+            let names = out.entry(slug.clone()).or_default();
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    println!(
+        "BO (jeux) : compositeur connu par Wikidata pour {} jeux.",
+        out.len()
+    );
+    Ok(out)
 }
 
 /// Le titre d'album se déclare-t-il lui-même BO ?
