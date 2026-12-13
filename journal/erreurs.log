@@ -131,3 +131,5 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 2026-12-13T03:29 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
 2026-12-13T06:48 UTC  BO films 369145 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/369145/credits?api_key=9750c3b21db2adf678132edb9f63d576)
 2026-12-13T06:48 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
+2026-12-13T12:48 UTC  BO films 369145 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/369145/credits?api_key=9750c3b21db2adf678132edb9f63d576)
+2026-12-13T12:48 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
