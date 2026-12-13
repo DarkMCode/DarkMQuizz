@@ -61,7 +61,7 @@ pub fn query(sparql: &str) -> Result<Option<Vec<Row>>, String> {
                 || (code == 504 && msg.contains("backend_timeout"))
                 || too_long(&msg) =>
         {
-            refused(format!("erreur {code} : {msg}"));
+            refused(format!("erreur {code} : {}", http::one_line(&msg)));
             return Ok(None);
         }
         Err(f) => return Err(f.text(ENDPOINT)),

@@ -44,7 +44,7 @@ impl Fail {
         let site = host(url);
         let text = match self {
             Fail::NotFound => format!("{site} : page introuvable ({url})"),
-            Fail::Status(code, msg) => format!("{site} : erreur {code} {msg}"),
+            Fail::Status(code, msg) => format!("{site} : erreur {code} {}", one_line(msg)),
             Fail::Network(e) => format!("{site} : pas de réponse ({e})"),
         };
         masked(&text)
@@ -64,6 +64,25 @@ fn agent() -> &'static ureq::Agent {
 
 /// Paramètres d'adresse qui contiennent une clé secrète.
 const SECRET_PARAMS: &[&str] = &["api_key", "key", "client_secret", "access_token", "token"];
+
+/// Réponse d'erreur d'un site, en une ligne pour le journal : le titre
+/// d'une page HTML (« Access Denied »), sinon le texte avec ses retours à
+/// la ligne et ses espaces répétés réduits à un espace.
+pub fn one_line(msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if let Some(start) = lower.find("<title>") {
+        let start = start + "<title>".len();
+        if let Some(len) = lower[start..].find("</title>") {
+            let title = msg[start..start + len]
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            if !title.is_empty() {
+                return format!("({})", title.join(" "));
+            }
+        }
+    }
+    msg.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Texte sans clés secrètes, pour l'afficher ou l'écrire dans le journal :
 /// la valeur de chaque paramètre secret d'une adresse (`?api_key=…`,
@@ -530,5 +549,16 @@ mod tests {
             masked("a (https://x.org/a?keyword=k&key=s)"),
             "a (https://x.org/a?keyword=k&key=***)"
         );
+    }
+
+    #[test]
+    fn erreur_sur_une_ligne() {
+        assert_eq!(
+            super::one_line(
+                "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>"
+            ),
+            "(Access Denied)"
+        );
+        assert_eq!(super::one_line("  Bad\n  gateway  "), "Bad gateway");
     }
 }
