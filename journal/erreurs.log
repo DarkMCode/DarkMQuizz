@@ -127,3 +127,5 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 2026-12-11T11:36 UTC  Musique (Deezer) : Wikidata : demande trop longue (noms anglais)
 2026-12-11T17:01 UTC  Musique (Deezer) : Wikidata : demande trop longue (nom anglais « rock music »)
 2026-12-12T23:18 UTC  base : qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers
+2026-12-13T01:49 UTC  BO films 369145 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/369145/credits?api_key=9750c3b21db2adf678132edb9f63d576)
+2026-12-13T03:29 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
