@@ -2,8 +2,10 @@
 //! assez connu de la base, l'album Deezer de sa BO, trouvé une fois pour
 //! toutes ; le jeu n'a plus qu'à lire un extrait.
 //!
-//! Une seule méthode, Deezer, pour toutes les BO, par deux chemins : le titre
-//! de l'œuvre, et le titre avec son compositeur (TMDB pour les films et les
+//! Une seule méthode, Deezer, pour toutes les BO. Recherche par le titre
+//! original, puis, s'il ne donne rien, par les autres titres de l'œuvre
+//! (titre français, autres titres de TMDB, autres noms d'IGDB : année exigée
+//! à un an près) ; chaque titre est cherché seul puis avec le compositeur (TMDB pour les films et les
 //! séries, Wikidata pour les jeux). Un album n'est retenu que si toutes ces
 //! règles sont vraies :
 //! 1. il est signé du compositeur de l'œuvre, ou classé dans le genre
@@ -51,9 +53,13 @@ const PLANCHER: f64 = 1000.0;
 const METHOD_STEP: &str = "bo:methode-deezer";
 /// Étape marquée quand les œuvres restées sans BO avec les premières règles
 /// (recherche « album: » de Deezer, refus quand plusieurs artistes, BO
-/// rangées par Deezer hors du genre Films, compositeur) ont été remises à
-/// chercher.
-const RULES_STEP: &str = "bo:regles-6";
+/// rangées par Deezer hors du genre Films, compositeur, autres titres) ont
+/// été remises à chercher.
+const RULES_STEP: &str = "bo:regles-7";
+
+/// Autres titres essayés au plus par œuvre (quand le titre original ne
+/// donne rien).
+const OTHER_TITLES: usize = 4;
 
 /// Œuvres cherchées en même temps (les demandes restent sous la limite de
 /// Deezer, réglée dans `http`).
@@ -121,6 +127,8 @@ struct Work {
     /// Jeux : identifiant IGDB textuel (« grand-theft-auto-v »), relié au
     /// compositeur par Wikidata.
     slug: String,
+    /// Autres titres connus dans la base (titre français, autres noms IGDB).
+    others: Vec<String>,
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
@@ -214,7 +222,7 @@ fn search_all(
                 };
                 let same = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
                 let result = composers(works, work, games)
-                    .and_then(|names| search(genre, work, same, &names));
+                    .and_then(|names| search_all_titles(genre, works, work, same, &names));
                 if send.send((*work, result)).is_err() {
                     break;
                 }
@@ -259,6 +267,8 @@ struct Stats {
     found: usize,
     /// Dont trouvées grâce au compositeur.
     by_composer: usize,
+    /// Dont trouvées grâce à un autre titre que le titre original.
+    by_other_title: usize,
     /// Œuvres : aucun album à ce titre.
     no_title: usize,
     /// Œuvres : albums au bon titre, tous refusés.
@@ -273,6 +283,7 @@ impl Stats {
     fn add(&mut self, o: &Stats) {
         self.found += o.found;
         self.by_composer += o.by_composer;
+        self.by_other_title += o.by_other_title;
         self.no_title += o.no_title;
         self.refused += o.refused;
         self.genre += o.genre;
@@ -282,10 +293,11 @@ impl Stats {
 
     fn line(&self) -> String {
         format!(
-            "{} trouvées (dont {} par le compositeur) — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
+            "{} trouvées (dont {} par le compositeur, {} par un autre titre) — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
              genre (sans mention de BO) {}, année {}, sans extrait {}",
             self.found,
             self.by_composer,
+            self.by_other_title,
             self.no_title,
             self.refused,
             self.genre,
@@ -346,12 +358,22 @@ fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u3
         };
         max = max.max(notoriety);
         let slug = data["slug"].as_str().unwrap_or_default().to_owned();
+        let mut others = vec![name.clone()];
+        others.extend(
+            data["autres_noms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str())
+                .map(str::to_owned),
+        );
         all.push((
             Work {
                 id,
                 title,
                 year,
                 slug,
+                others,
             },
             notoriety,
         ));
@@ -421,11 +443,12 @@ type Album = (i64, String, String, String);
 fn search(
     genre: i64,
     work: &Work,
+    title: &str,
     same_title: u32,
     composers: &[String],
 ) -> Result<(Option<Album>, Stats), String> {
     let mut stats = Stats::default();
-    let wanted = normalize(&work.title);
+    let wanted = normalize(title);
     if wanted.is_empty() {
         stats.no_title += 1;
         return Ok((None, stats));
@@ -440,7 +463,7 @@ fn search(
     let mut candidates: Vec<(u8, i64)> = Vec::new();
     let mut same_name = false;
     collect(
-        &format!("{API}/search/album?q={}&limit=100", encode(&work.title)),
+        &format!("{API}/search/album?q={}&limit=100", encode(title)),
         genre,
         &wanted,
         &composers,
@@ -455,7 +478,7 @@ fn search(
             collect(
                 &format!(
                     "{API}/search/album?q={}&limit=50",
-                    encode(&format!("{} {composer}", work.title))
+                    encode(&format!("{title} {composer}"))
                 ),
                 genre,
                 &wanted,
@@ -564,6 +587,97 @@ fn collect(
         candidates.push((rank, id));
     }
     Ok(())
+}
+
+/// La BO d'une œuvre : par le titre original, puis, s'il ne donne rien, par
+/// ses autres titres (année exigée à un an près : un autre titre peut être
+/// celui d'une autre œuvre).
+fn search_all_titles(
+    genre: i64,
+    works: &str,
+    work: &Work,
+    same_title: u32,
+    composers: &[String],
+) -> Result<(Option<Album>, Stats), String> {
+    let (album, mut stats) = search(genre, work, &work.title, same_title, composers)?;
+    if album.is_some() {
+        return Ok((album, stats));
+    }
+    for title in other_titles(works, work)? {
+        let (album, other) = search(genre, work, &title, 2, composers)?;
+        // Albums refusés : comptés ; l'œuvre, elle, n'est comptée qu'une fois.
+        stats.genre += other.genre;
+        stats.year += other.year;
+        stats.preview += other.preview;
+        if album.is_some() {
+            stats.found += 1;
+            stats.by_composer += other.by_composer;
+            stats.by_other_title += 1;
+            stats.no_title = 0;
+            stats.refused = 0;
+            return Ok((album, stats));
+        }
+    }
+    Ok((None, stats))
+}
+
+/// Autres titres d'une œuvre, différents du titre original : titre de la
+/// base (français) et autres noms IGDB, puis, pour les films et les séries,
+/// les autres titres de TMDB (américain et anglais d'abord). Au plus
+/// `OTHER_TITLES`.
+fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
+    let mut titles: Vec<String> = work.others.clone();
+    let url = match works {
+        "films" => Some(format!(
+            "https://api.themoviedb.org/3/movie/{}/alternative_titles?api_key={}",
+            work.id,
+            crate::tmdb::key()?
+        )),
+        "series" => Some(format!(
+            "https://api.themoviedb.org/3/tv/{}/alternative_titles?api_key={}",
+            work.id,
+            crate::tmdb::key()?
+        )),
+        _ => None,
+    };
+    if let Some(url) = url {
+        let found = http::get_json(&url, &[])?;
+        // Films : « titles » ; séries : « results ».
+        let list: Vec<&Value> = found["titles"]
+            .as_array()
+            .or_else(|| found["results"].as_array())
+            .into_iter()
+            .flatten()
+            .collect();
+        for country in ["US", "GB"] {
+            titles.extend(
+                list.iter()
+                    .filter(|t| t["iso_3166_1"].as_str() == Some(country))
+                    .filter_map(|t| t["title"].as_str())
+                    .map(str::to_owned),
+            );
+        }
+        titles.extend(
+            list.iter()
+                .filter(|t| !matches!(t["iso_3166_1"].as_str(), Some("US" | "GB")))
+                .filter_map(|t| t["title"].as_str())
+                .map(str::to_owned),
+        );
+    }
+    let mut seen = vec![normalize(&work.title)];
+    let mut out = Vec::new();
+    for title in titles {
+        let key = normalize(&title);
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(title);
+        if out.len() == OTHER_TITLES {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Compositeurs d'une œuvre : TMDB pour les films et les séries
