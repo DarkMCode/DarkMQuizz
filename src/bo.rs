@@ -640,7 +640,8 @@ fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
         _ => None,
     };
     if let Some(url) = url {
-        let found = http::get_json(&url, &[])?;
+        // Œuvre supprimée de TMDB : pas d'autre titre.
+        let found = http::get_json_opt(&url, &[])?.unwrap_or(Value::Null);
         // Films : « titles » ; séries : « results ».
         let list: Vec<&Value> = found["titles"]
             .as_array()
@@ -693,7 +694,10 @@ fn composers(
         ),
         _ => return Ok(games.get(&work.slug).cloned().unwrap_or_default()),
     };
-    let credits = http::get_json(&url, &[])?;
+    // Œuvre supprimée de TMDB : aucun compositeur connu.
+    let Some(credits) = http::get_json_opt(&url, &[])? else {
+        return Ok(Vec::new());
+    };
     let mut original = Vec::new();
     let mut music = Vec::new();
     for person in credits["crew"].as_array().into_iter().flatten() {

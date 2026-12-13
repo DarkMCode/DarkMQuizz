@@ -42,11 +42,12 @@ pub enum Fail {
 impl Fail {
     pub fn text(&self, url: &str) -> String {
         let site = host(url);
-        match self {
+        let text = match self {
             Fail::NotFound => format!("{site} : page introuvable ({url})"),
             Fail::Status(code, msg) => format!("{site} : erreur {code} {msg}"),
             Fail::Network(e) => format!("{site} : pas de réponse ({e})"),
-        }
+        };
+        masked(&text)
     }
 }
 
@@ -59,6 +60,41 @@ fn agent() -> &'static ureq::Agent {
             .timeout_read(Duration::from_secs(180))
             .build()
     })
+}
+
+/// Paramètres d'adresse qui contiennent une clé secrète.
+const SECRET_PARAMS: &[&str] = &["api_key", "key", "client_secret", "access_token", "token"];
+
+/// Texte sans clés secrètes, pour l'afficher ou l'écrire dans le journal :
+/// la valeur de chaque paramètre secret d'une adresse (`?api_key=…`,
+/// `&client_secret=…`) est remplacée par `***`, où qu'elle soit dans le texte.
+pub fn masked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while let Some(pos) = rest.find(['?', '&']) {
+        out.push_str(&rest[..=pos]);
+        rest = &rest[pos + 1..];
+        for name in SECRET_PARAMS {
+            if let Some(value) = rest.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                let len = value
+                    .find(|c: char| {
+                        c == '&'
+                            || c == '#'
+                            || c == ':'
+                            || c == ')'
+                            || c == '"'
+                            || c.is_whitespace()
+                    })
+                    .unwrap_or(value.len());
+                out.push_str(name);
+                out.push_str("=***");
+                rest = &value[len..];
+                continue 'scan;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn host(url: &str) -> &str {
@@ -410,7 +446,10 @@ pub fn download(url: &str, path: &Path) -> Result<bool, String> {
         }
         thread::sleep(Duration::from_secs(30 << attempt.min(3)));
     }
-    Err(format!("{site} : téléchargement impossible ({url})"))
+    Err(format!(
+        "{site} : téléchargement impossible ({})",
+        masked(url)
+    ))
 }
 
 /// Lit un fichier compressé ligne par ligne (`lbzip2` ou `gzip` pour
@@ -462,5 +501,34 @@ pub fn read_lines(
             "{} : fichier abîmé ({decompressor})",
             path.display()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::masked;
+
+    #[test]
+    fn cles_masquees() {
+        assert_eq!(
+            masked("https://api.themoviedb.org/3/movie/1/credits?api_key=abc123"),
+            "https://api.themoviedb.org/3/movie/1/credits?api_key=***"
+        );
+        assert_eq!(
+            masked("https://id.twitch.tv/oauth2/token?client_id=x&client_secret=y&grant_type=z"),
+            "https://id.twitch.tv/oauth2/token?client_id=x&client_secret=***&grant_type=z"
+        );
+        assert_eq!(
+            masked("https://api.deezer.com/search?q=a"),
+            "https://api.deezer.com/search?q=a"
+        );
+        assert_eq!(
+            masked("pas de réponse (https://x.org/a?api_key=abc: Connection reset)"),
+            "pas de réponse (https://x.org/a?api_key=***: Connection reset)"
+        );
+        assert_eq!(
+            masked("a (https://x.org/a?keyword=k&key=s)"),
+            "a (https://x.org/a?keyword=k&key=***)"
+        );
     }
 }
