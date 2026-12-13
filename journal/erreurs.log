@@ -135,3 +135,19 @@ body { display: flex; flex-direction: column; min-height: 100vh; background: #ff
 2026-12-13T12:48 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
 2026-12-13T18:48 UTC  BO films 369145 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/369145/credits?api_key=9750c3b21db2adf678132edb9f63d576)
 2026-12-13T18:48 UTC  BO films 588211 : api.themoviedb.org : page introuvable (https://api.themoviedb.org/3/movie/588211/credits?api_key=9750c3b21db2adf678132edb9f63d576)
+2026-12-13T23:27 UTC  vérification Musique (Deezer) : api.deezer.com : erreur 403 <HTML><HEAD>
+<TITLE>Access Denied</TITLE>
+</HEAD><BODY>
+<H1>Access Denied</H1>
+ 
+You don't have permission to access "http&#58;&#47;&#47;api&#46;deezer&#46;com&#47;genre" on this server.<P>
+Reference&#32;&#35;18&#46;320c3417&#46;1797204460&#46;eb1637d1
+<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46
+2026-12-13T23:27 UTC  vérification Bandes originales (Deezer) : api.deezer.com : erreur 403 <HTML><HEAD>
+<TITLE>Access Denied</TITLE>
+</HEAD><BODY>
+<H1>Access Denied</H1>
+ 
+You don't have permission to access "http&#58;&#47;&#47;api&#46;deezer&#46;com&#47;genre" on this server.<P>
+Reference&#32;&#35;18&#46;330c3417&#46;1797204461&#46;33d3466f
+<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46
