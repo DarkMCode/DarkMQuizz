@@ -3,9 +3,8 @@
 //! toutes ; le jeu n'a plus qu'à lire un extrait.
 //!
 //! Une seule méthode, Deezer, pour toutes les BO. Recherche par le titre
-//! original, puis, s'il ne donne rien, par les autres titres de l'œuvre
-//! (titre français, autres titres de TMDB, autres noms d'IGDB : année exigée
-//! à un an près) ; chaque titre est cherché seul puis avec le compositeur (TMDB pour les films et les
+//! original, puis, s'il ne donne rien, par le titre français et le titre
+//! américain ou anglais (TMDB) de l'œuvre (année exigée à un an près) ; chaque titre est cherché seul puis avec le compositeur (TMDB pour les films et les
 //! séries, Wikidata pour les jeux). Un album n'est retenu que si toutes ces
 //! règles sont vraies :
 //! 1. il est signé du compositeur de l'œuvre, ou classé dans le genre
@@ -58,8 +57,8 @@ const METHOD_STEP: &str = "bo:methode-deezer";
 const RULES_STEP: &str = "bo:regles-7";
 
 /// Autres titres essayés au plus par œuvre (quand le titre original ne
-/// donne rien).
-const OTHER_TITLES: usize = 4;
+/// donne rien) : le titre français, puis l'américain ou l'anglais.
+const OTHER_TITLES: usize = 2;
 
 /// Œuvres cherchées en même temps (les demandes restent sous la limite de
 /// Deezer, réglée dans `http`).
@@ -471,9 +470,10 @@ fn search(
         &mut same_name,
         &mut stats,
     )?;
-    // 2e chemin : le titre avec chaque compositeur, si le premier n'a pas
-    // trouvé d'album signé de lui.
-    if !candidates.iter().any(|(rank, _)| *rank == 0) {
+    // 2e chemin : le titre avec chaque compositeur, seulement si Deezer a
+    // des albums à ce titre mais aucun signé de lui (s'il n'en a aucun, une
+    // recherche de plus ne servirait à rien).
+    if same_name && !candidates.iter().any(|(rank, _)| *rank == 0) {
         for composer in composers.iter().take(2) {
             collect(
                 &format!(
@@ -621,12 +621,11 @@ fn search_all_titles(
     Ok((None, stats))
 }
 
-/// Autres titres d'une œuvre, différents du titre original : titre de la
-/// base (français) et autres noms IGDB, puis, pour les films et les séries,
-/// les autres titres de TMDB (américain et anglais d'abord). Au plus
-/// `OTHER_TITLES`.
+/// Autres titres d'une œuvre, différents du titre original : le titre de la
+/// base (français ; pour un jeu, son nom), puis le titre américain ou
+/// anglais de TMDB pour les films et les séries. Au plus `OTHER_TITLES`.
 fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
-    let mut titles: Vec<String> = work.others.clone();
+    let mut titles: Vec<String> = work.others.iter().take(1).cloned().collect();
     let url = match works {
         "films" => Some(format!(
             "https://api.themoviedb.org/3/movie/{}/alternative_titles?api_key={}",
@@ -657,12 +656,6 @@ fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
                     .map(str::to_owned),
             );
         }
-        titles.extend(
-            list.iter()
-                .filter(|t| !matches!(t["iso_3166_1"].as_str(), Some("US" | "GB")))
-                .filter_map(|t| t["title"].as_str())
-                .map(str::to_owned),
-        );
     }
     let mut seen = vec![normalize(&work.title)];
     let mut out = Vec::new();
