@@ -27,7 +27,7 @@
 //! seule fois (étape `bo:<thème>:<id>`) : seules les nouvelles le sont aux
 //! lancements suivants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -54,7 +54,7 @@ const METHOD_STEP: &str = "bo:methode-deezer";
 /// (recherche « album: » de Deezer, refus quand plusieurs artistes, BO
 /// rangées par Deezer hors du genre Films, compositeur, autres titres) ont
 /// été remises à chercher.
-const RULES_STEP: &str = "bo:regles-7";
+const RULES_STEP: &str = "bo:regles-8";
 
 /// Autres titres essayés au plus par œuvre (quand le titre original ne
 /// donne rien) : le titre français, puis l'américain ou l'anglais.
@@ -128,6 +128,9 @@ struct Work {
     slug: String,
     /// Autres titres connus dans la base (titre français, autres noms IGDB).
     others: Vec<String>,
+    /// Jeux : le jeu d'origine, si celui-ci en est un portage ou une version
+    /// (même jeu, même musique), selon IGDB.
+    origin: Option<String>,
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
@@ -169,8 +172,22 @@ pub fn build(ctx: &mut Ctx) -> Res {
         "BO : une demande à Deezer toutes les {:.2} s (limite publiée de Deezer).",
         http::current_interval("api.deezer.com").as_secs_f64()
     );
+    // Titres de toutes les œuvres de la base (films, séries, jeux) : un album
+    // n'est pas pris si le titre cherché y fait partie du titre d'une autre
+    // œuvre (« The Dark Knight » pour « Dark »).
+    let mut lists = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
     for (works, theme) in KINDS {
-        let (all, titles) = works_of(ctx, works)?;
+        let (all, titles, main) = works_of(ctx, works)?;
+        known.extend(titles.keys().cloned());
+        lists.push((*works, *theme, all, titles, main));
+    }
+    for (works, theme, all, titles, main) in &lists {
+        // Jeux : les portages doivent être connus avant de chercher.
+        if *works == "jeux" && !ctx.db.done(crate::igdb::PORTS_STEP)? {
+            println!("BO (jeux) : en attente de la relecture des jeux d'IGDB (portages).");
+            continue;
+        }
         let todo: Vec<&Work> = all
             .iter()
             .filter(|w| !ctx.db.done(&step(theme, &w.id)).unwrap_or(false))
@@ -181,7 +198,15 @@ pub fn build(ctx: &mut Ctx) -> Res {
         } else {
             HashMap::new()
         };
-        search_all(ctx, genre, works, theme, &todo, &titles, &games)?;
+        let lists = Lists {
+            titles,
+            main,
+            known: &known,
+        };
+        search_all(ctx, genre, works, theme, &todo, &lists, &games)?;
+        if *works == "jeux" {
+            copy_ports(ctx, theme, all)?;
+        }
     }
     Ok(())
 }
@@ -194,7 +219,7 @@ fn search_all(
     works: &str,
     theme: &'static str,
     todo: &[&Work],
-    titles: &HashMap<String, u32>,
+    lists: &Lists,
     games: &HashMap<String, Vec<String>>,
 ) -> Res {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -219,9 +244,8 @@ fn search_all(
                 let Some(work) = todo.get(i) else {
                     break;
                 };
-                let same = titles.get(&normalize(&work.title)).copied().unwrap_or(0);
                 let result = composers(works, work, games)
-                    .and_then(|names| search_all_titles(genre, works, work, same, &names));
+                    .and_then(|names| search_all_titles(genre, works, work, &names, lists));
                 if send.send((*work, result)).is_err() {
                     break;
                 }
@@ -268,6 +292,8 @@ struct Stats {
     by_composer: usize,
     /// Dont trouvées grâce à un autre titre que le titre original.
     by_other_title: usize,
+    /// Dont trouvées par un nom d'album qui contient le titre.
+    by_contains: usize,
     /// Œuvres : aucun album à ce titre.
     no_title: usize,
     /// Œuvres : albums au bon titre, tous refusés.
@@ -283,6 +309,7 @@ impl Stats {
         self.found += o.found;
         self.by_composer += o.by_composer;
         self.by_other_title += o.by_other_title;
+        self.by_contains += o.by_contains;
         self.no_title += o.no_title;
         self.refused += o.refused;
         self.genre += o.genre;
@@ -292,11 +319,12 @@ impl Stats {
 
     fn line(&self) -> String {
         format!(
-            "{} trouvées (dont {} par le compositeur, {} par un autre titre) — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
+            "{} trouvées (dont {} par le compositeur, {} par un autre titre, {} par un nom qui contient le titre) — sans BO : aucun album à ce titre {}, albums refusés {} — albums refusés : \
              genre (sans mention de BO) {}, année {}, sans extrait {}",
             self.found,
             self.by_composer,
             self.by_other_title,
+            self.by_contains,
             self.no_title,
             self.refused,
             self.genre,
@@ -319,7 +347,21 @@ fn report(e: &str) {
 /// Les œuvres à chercher (au-dessus du plancher, les plus connues d'abord),
 /// et le nombre d'œuvres de la base par titre (remakes…).
 #[allow(clippy::type_complexity)]
-fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u32>), String> {
+/// Titres d'un genre d'œuvres et de toute la base, pour la recherche.
+struct Lists<'a> {
+    /// Nombre d'œuvres de ce genre par titre normalisé.
+    titles: &'a HashMap<String, u32>,
+    /// Le même, sans les portages et versions d'un autre jeu.
+    main: &'a HashMap<String, u32>,
+    /// Titres normalisés de toutes les œuvres de la base.
+    known: &'a HashSet<String>,
+}
+
+/// Œuvres d'un genre, nombre d'œuvres par titre, et le même sans les
+/// portages et versions d'un autre jeu.
+type WorksOf = (Vec<Work>, HashMap<String, u32>, HashMap<String, u32>);
+
+fn works_of(ctx: &mut Ctx, works: &str) -> Result<WorksOf, String> {
     let conn = ctx.db.conn();
     let mut stmt = conn
         .prepare(
@@ -339,9 +381,23 @@ fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u3
         .map_err(|e| e.to_string())?;
     let mut all = Vec::new();
     let mut max = 0i64;
+    // Jeux : portage ou version → jeu d'origine (IGDB).
+    let mut origin_of: HashMap<String, String> = HashMap::new();
     for row in rows {
         let (id, name, notoriety, data) = row.map_err(|e| e.to_string())?;
         let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+        for port in data["portages"].as_array().into_iter().flatten() {
+            if let Some(port) = port.as_u64().map(|p| p.to_string()) {
+                if port != id {
+                    origin_of.insert(port, id.clone());
+                }
+            }
+        }
+        if let Some(parent) = data["version_de"].as_u64().map(|v| v.to_string()) {
+            if parent != id {
+                origin_of.insert(id.clone(), parent);
+            }
+        }
         let title = data["original"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -373,13 +429,20 @@ fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u3
                 year,
                 slug,
                 others,
+                origin: None,
             },
             notoriety,
         ));
     }
     let mut titles: HashMap<String, u32> = HashMap::new();
-    for (w, _) in &all {
-        *titles.entry(normalize(&w.title)).or_default() += 1;
+    let mut main: HashMap<String, u32> = HashMap::new();
+    for (w, _) in &mut all {
+        w.origin = origin_of.get(&w.id).cloned();
+        let key = normalize(&w.title);
+        if w.origin.is_none() {
+            *main.entry(key.clone()).or_default() += 1;
+        }
+        *titles.entry(key).or_default() += 1;
     }
     let floor = (max as f64 / PLANCHER).max(1.0);
     let mut kept: Vec<(Work, i64)> = all
@@ -387,7 +450,7 @@ fn works_of(ctx: &mut Ctx, works: &str) -> Result<(Vec<Work>, HashMap<String, u3
         .filter(|(_, n)| *n as f64 >= floor)
         .collect();
     kept.sort_by(|a, b| b.1.cmp(&a.1));
-    Ok((kept.into_iter().map(|(w, _)| w).collect(), titles))
+    Ok((kept.into_iter().map(|(w, _)| w).collect(), titles, main))
 }
 
 /// Demande à Deezer ; « trop de demandes » (code 4 dans la réponse) :
@@ -439,12 +502,16 @@ type Album = (i64, String, String, String);
 /// La BO d'une œuvre selon les règles du module, ou `None`, avec les
 /// comptes de cette recherche. `same_title` : nombre d'œuvres de la base qui
 /// ont ce titre (elle comprise) ; `composers` : ses compositeurs.
+#[allow(clippy::too_many_arguments)]
 fn search(
+    mode: Mode,
     genre: i64,
     work: &Work,
     title: &str,
     same_title: u32,
     composers: &[String],
+    known: &HashSet<String>,
+    cache: &mut Cache,
 ) -> Result<(Option<Album>, Stats), String> {
     let mut stats = Stats::default();
     let wanted = normalize(title);
@@ -463,9 +530,12 @@ fn search(
     let mut same_name = false;
     collect(
         &format!("{API}/search/album?q={}&limit=100", encode(title)),
+        mode,
         genre,
         &wanted,
         &composers,
+        known,
+        cache,
         &mut candidates,
         &mut same_name,
         &mut stats,
@@ -480,9 +550,12 @@ fn search(
                     "{API}/search/album?q={}&limit=50",
                     encode(&format!("{title} {composer}"))
                 ),
+                mode,
                 genre,
                 &wanted,
                 &composers,
+                known,
+                cache,
                 &mut candidates,
                 &mut same_name,
                 &mut stats,
@@ -496,7 +569,7 @@ fn search(
     candidates.sort();
     candidates.dedup_by_key(|(_, id)| *id);
     for (rank, id) in candidates {
-        let detail = deezer(&format!("{API}/album/{id}"))?;
+        let detail = fetch(cache, &format!("{API}/album/{id}"))?;
         let date = detail["release_date"]
             .as_str()
             .unwrap_or_default()
@@ -538,23 +611,33 @@ fn search(
     Ok((None, stats))
 }
 
-/// Les albums d'une recherche Deezer qui portent le titre de l'œuvre, avec
+/// Les albums d'une recherche Deezer qui portent le titre de l'œuvre
+/// (`Mode::Exact`) ou dont le nom le contient (`Mode::Contains`), avec
 /// leur rang : 0 signé du compositeur, 1 genre Films avec mention de BO,
 /// 2 genre Films, 3 autre genre avec mention de BO ; autre genre sans
 /// compositeur ni mention de BO : refusé (album sans rapport).
+#[allow(clippy::too_many_arguments)]
 fn collect(
     url: &str,
+    mode: Mode,
     genre: i64,
     wanted: &str,
     composers: &[String],
+    known: &HashSet<String>,
+    cache: &mut Cache,
     candidates: &mut Vec<(u8, i64)>,
     same_name: &mut bool,
     stats: &mut Stats,
 ) -> Result<(), String> {
-    let found = deezer(url)?;
+    let found = fetch(cache, url)?;
     for album in found["data"].as_array().into_iter().flatten() {
         let title = album["title"].as_str().unwrap_or_default();
-        if normalize(&strip_markers(title)) != wanted {
+        let kept = match mode {
+            // Règle d'origine : le nom, sans ses mentions de BO, est le titre.
+            Mode::Exact => normalize(&strip_markers(title)) == wanted,
+            Mode::Contains => contains_title(title, wanted, known),
+        };
+        if !kept {
             continue;
         }
         *same_name = true;
@@ -589,22 +672,67 @@ fn collect(
     Ok(())
 }
 
-/// La BO d'une œuvre : par le titre original, puis, s'il ne donne rien, par
-/// ses autres titres (année exigée à un an près : un autre titre peut être
-/// celui d'une autre œuvre).
+/// Façon de comparer le nom d'un album au titre de l'œuvre.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Le nom, sans ses mentions de BO, est le titre (règle d'origine).
+    Exact,
+    /// Le nom contient le titre (voir `contains_title`).
+    Contains,
+}
+
+/// Réponses de Deezer déjà reçues pour une œuvre : une même recherche n'est
+/// jamais demandée deux fois.
+type Cache = HashMap<String, Value>;
+
+fn fetch(cache: &mut Cache, url: &str) -> Result<Value, String> {
+    if let Some(found) = cache.get(url) {
+        return Ok(found.clone());
+    }
+    let found = deezer(url)?;
+    cache.insert(url.to_owned(), found.clone());
+    Ok(found)
+}
+
+/// La BO d'une œuvre, dans cet ordre (chaque étape seulement si les
+/// précédentes n'ont rien trouvé) :
+/// 1. la recherche d'origine, inchangée : titre original, puis ses autres
+///    titres, nom de l'album identique au titre ;
+/// 2. nom de l'album qui contient le titre : titre original, puis ses autres
+///    titres (et, pour un jeu, ses autres noms IGDB) ;
+/// 3. jeu d'origine qui porte le même nom que ses portages : comme un jeu au
+///    nom unique (ses portages ne comptent pas comme d'autres jeux).
+///
+/// Autres titres : année exigée à un an près (un autre titre peut être celui
+/// d'une autre œuvre).
 fn search_all_titles(
     genre: i64,
     works: &str,
     work: &Work,
-    same_title: u32,
     composers: &[String],
+    lists: &Lists,
 ) -> Result<(Option<Album>, Stats), String> {
-    let (album, mut stats) = search(genre, work, &work.title, same_title, composers)?;
-    if album.is_some() {
-        return Ok((album, stats));
-    }
-    for title in other_titles(works, work)? {
-        let (album, other) = search(genre, work, &title, 2, composers)?;
+    let key = normalize(&work.title);
+    let same_title = lists.titles.get(&key).copied().unwrap_or(0);
+    let own_title = lists.main.get(&key).copied().unwrap_or(0);
+    let mut cache = Cache::new();
+    let mut stats = Stats::default();
+    let mut first = true;
+    let mut found = |album: Option<Album>,
+                     other: Stats,
+                     other_title: bool,
+                     contains: bool,
+                     stats: &mut Stats|
+     -> Option<Album> {
+        if first {
+            // La première recherche donne les comptes de l'œuvre.
+            first = false;
+            *stats = other;
+            if album.is_some() && contains {
+                stats.by_contains += 1;
+            }
+            return album;
+        }
         // Albums refusés : comptés ; l'œuvre, elle, n'est comptée qu'une fois.
         stats.genre += other.genre;
         stats.year += other.year;
@@ -612,19 +740,93 @@ fn search_all_titles(
         if album.is_some() {
             stats.found += 1;
             stats.by_composer += other.by_composer;
-            stats.by_other_title += 1;
+            if other_title {
+                stats.by_other_title += 1;
+            }
+            if contains {
+                stats.by_contains += 1;
+            }
             stats.no_title = 0;
             stats.refused = 0;
-            return Ok((album, stats));
+        }
+        album
+    };
+    let (today, extra) = other_titles(works, work)?;
+    // 1. Recherche d'origine.
+    let (album, other) = search(
+        Mode::Exact,
+        genre,
+        work,
+        &work.title,
+        same_title,
+        composers,
+        lists.known,
+        &mut cache,
+    )?;
+    if let Some(album) = found(album, other, false, false, &mut stats) {
+        return Ok((Some(album), stats));
+    }
+    for title in &today {
+        let (album, other) = search(
+            Mode::Exact,
+            genre,
+            work,
+            title,
+            2,
+            composers,
+            lists.known,
+            &mut cache,
+        )?;
+        if let Some(album) = found(album, other, true, false, &mut stats) {
+            return Ok((Some(album), stats));
+        }
+    }
+    // 2. Nom qui contient le titre.
+    let titles = std::iter::once((&work.title, same_title, false))
+        .chain(today.iter().chain(&extra).map(|t| (t, 2, true)));
+    for (title, same, other_title) in titles {
+        let (album, other) = search(
+            Mode::Contains,
+            genre,
+            work,
+            title,
+            same,
+            composers,
+            lists.known,
+            &mut cache,
+        )?;
+        if let Some(album) = found(album, other, other_title, true, &mut stats) {
+            return Ok((Some(album), stats));
+        }
+    }
+    // 3. Jeu d'origine du même nom que ses portages.
+    if works == "jeux" && work.origin.is_none() && same_title > 1 && own_title == 1 {
+        for mode in [Mode::Exact, Mode::Contains] {
+            let (album, other) = search(
+                mode,
+                genre,
+                work,
+                &work.title,
+                1,
+                composers,
+                lists.known,
+                &mut cache,
+            )?;
+            if let Some(album) = found(album, other, false, mode == Mode::Contains, &mut stats) {
+                return Ok((Some(album), stats));
+            }
         }
     }
     Ok((None, stats))
 }
 
-/// Autres titres d'une œuvre, différents du titre original : le titre de la
-/// base (français ; pour un jeu, son nom), puis le titre américain ou
-/// anglais de TMDB pour les films et les séries. Au plus `OTHER_TITLES`.
-fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
+/// Autres titres d'une œuvre, différents du titre original :
+/// - ceux de la recherche d'origine : le titre de la base (français ; pour
+///   un jeu, son nom), puis le titre américain ou anglais de TMDB pour les
+///   films et les séries ; au plus `OTHER_TITLES` ;
+/// - en plus, pour un jeu : ses autres noms IGDB utilisables (voir
+///   `game_title`) ; au plus `OTHER_TITLES`.
+fn other_titles(works: &str, work: &Work) -> Result<(Vec<String>, Vec<String>), String> {
     let mut titles: Vec<String> = work.others.iter().take(1).cloned().collect();
     let url = match works {
         "films" => Some(format!(
@@ -659,19 +861,138 @@ fn other_titles(works: &str, work: &Work) -> Result<Vec<String>, String> {
         }
     }
     let mut seen = vec![normalize(&work.title)];
-    let mut out = Vec::new();
+    let mut today = Vec::new();
     for title in titles {
         let key = normalize(&title);
         if key.is_empty() || seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        out.push(title);
-        if out.len() == OTHER_TITLES {
+        today.push(title);
+        if today.len() == OTHER_TITLES {
             break;
         }
     }
-    Ok(out)
+    let mut extra = Vec::new();
+    if works == "jeux" {
+        for name in work.others.iter().skip(1).filter(|n| game_title(n)) {
+            let key = normalize(name);
+            if key.is_empty() || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            extra.push(name.clone());
+            if extra.len() == OTHER_TITLES {
+                break;
+            }
+        }
+    }
+    Ok((today, extra))
+}
+
+/// Autre nom de jeu utilisable pour chercher sa BO : lettres latines, pas
+/// un nom de fichier (« portal2.exe »), pas un sigle (« RDR2 » : un seul mot
+/// de 6 caractères au plus).
+fn game_title(name: &str) -> bool {
+    let name = name.trim();
+    let latin = name
+        .chars()
+        .all(|c| c.is_ascii() || ('\u{c0}'..='\u{24f}').contains(&c));
+    let file = name.to_lowercase().ends_with(".exe");
+    let acronym = !name.contains(' ') && name.chars().count() <= 6;
+    latin && !file && !acronym
+}
+
+/// Le nom d'un album contient-il le titre de l'œuvre (`wanted`, déjà
+/// normalisé), en mots entiers ? Non si, à un endroit où il apparaît, le
+/// titre fait partie du titre d'une autre œuvre de la base (`known`) :
+/// « The Dark Knight » pour « Dark », « Portal 2 » pour « Portal ».
+fn contains_title(album: &str, wanted: &str, known: &HashSet<String>) -> bool {
+    let name = normalize(album);
+    let words: Vec<&str> = name.split(' ').collect();
+    let title: Vec<&str> = wanted.split(' ').collect();
+    let len = title.len();
+    if wanted.is_empty() || words.len() < len {
+        return false;
+    }
+    let mut found = false;
+    for start in 0..=words.len() - len {
+        if words[start..start + len] != title[..] {
+            continue;
+        }
+        found = true;
+        for from in 0..=start {
+            for to in start + len..=words.len() {
+                if to - from > len && known.contains(&words[from..to].join(" ")) {
+                    return false;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Jeux : un portage ou une version sans BO à lui reçoit celle de son jeu
+/// d'origine (même jeu, même musique).
+fn copy_ports(ctx: &mut Ctx, theme: &'static str, all: &[Work]) -> Res {
+    // Portages et versions déjà cherchés (avec ou sans BO à eux).
+    let mut ports = Vec::new();
+    for work in all {
+        if let Some(origin) = &work.origin {
+            if ctx.db.done(&step(theme, &work.id))? {
+                ports.push((work.id.clone(), origin.clone()));
+            }
+        }
+    }
+    let mut copies = Vec::new();
+    {
+        let conn = ctx.db.conn();
+        let mut get = conn
+            .prepare("SELECT name, link, data FROM items WHERE theme = ?1 AND id = ?2 LIMIT 1")
+            .map_err(|e| e.to_string())?;
+        for (id, origin) in &ports {
+            let own = get
+                .query_map([theme, id.as_str()], |_| Ok(()))
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some();
+            if own {
+                continue;
+            }
+            let from = get
+                .query_map([theme, origin.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .next()
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if let Some((name, link, data)) = from {
+                copies.push(Item {
+                    theme,
+                    subset: "tous".to_owned(),
+                    id: id.clone(),
+                    name,
+                    notoriety: 0,
+                    link,
+                    data,
+                });
+            }
+        }
+    }
+    let count = copies.len();
+    for item in copies {
+        let done = step(theme, &item.id);
+        ctx.db.save_step(&done, &[item])?;
+    }
+    if count > 0 {
+        println!("BO (jeux) : {count} portages reçoivent la BO de leur jeu d'origine.");
+    }
+    Ok(())
 }
 
 /// Compositeurs d'une œuvre : TMDB pour les films et les séries
@@ -863,6 +1184,56 @@ fn strip_markers(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nom_qui_contient_le_titre() {
+        let known: HashSet<String> = [
+            "dark",
+            "the dark",
+            "the dark knight",
+            "portal",
+            "portal 2",
+            "better call saul",
+        ]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+        let c = |album: &str, wanted: &str| contains_title(album, wanted, &known);
+        assert!(c(
+            "Better Call Saul, Vol. 1 (Original Score from the TV Series)",
+            "better call saul"
+        ));
+        assert!(c(
+            "The Music of Red Dead Redemption 2 (Original Score)",
+            "red dead redemption 2"
+        ));
+        assert!(c(
+            "Portal 2: Songs to Test By (Original Game Soundtrack)",
+            "portal 2"
+        ));
+        assert!(!c(
+            "Portal 2: Songs to Test By (Original Game Soundtrack)",
+            "portal"
+        ));
+        assert!(!c(
+            "The Dark Knight (Original Motion Picture Soundtrack)",
+            "dark"
+        ));
+        assert!(!c("The Dark, Vol. 1", "dark"));
+        assert!(c("The Dark, Vol. 1", "the dark"));
+        assert!(!c("Darkness Falls", "dark"));
+        assert!(c("Dark (Original Music from the Netflix Series)", "dark"));
+    }
+
+    #[test]
+    fn autres_noms_de_jeux() {
+        assert!(game_title("The Elder Scrolls 5: Skyrim"));
+        assert!(game_title("Pokémon Rouge"));
+        assert!(!game_title("portal2.exe"));
+        assert!(!game_title("RDR2"));
+        assert!(!game_title("荒野大镖客2"));
+        assert!(!game_title("포털 2"));
+    }
 
     #[test]
     fn mentions_retirees() {

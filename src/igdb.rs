@@ -11,6 +11,10 @@ use crate::{db::Item, http, time_left, Ctx, Res};
 const API: &str = "https://api.igdb.com/v4";
 const PAGE: usize = 500;
 
+/// Étape faite une fois tous les jeux relus avec leurs portages et leur jeu
+/// d'origine (pour les BO : même jeu, même musique).
+pub const PORTS_STEP: &str = "igdb:portages-lus";
+
 fn credentials() -> Result<(String, String), String> {
     let id = std::env::var("TWITCH_CLIENT_ID").unwrap_or_default();
     let secret = std::env::var("TWITCH_CLIENT_SECRET").unwrap_or_default();
@@ -121,6 +125,9 @@ fn items(game: &serde_json::Value) -> Vec<Item> {
         "genres": ids(&game["genres"]),
         "plateformes": ids(&game["platforms"]),
         "slug": game["slug"].as_str(),
+        // Portages de ce jeu, et jeu d'origine s'il en est une version.
+        "portages": ids(&game["ports"]),
+        "version_de": game["version_parent"].as_u64(),
     })
     .to_string();
     let link = game["cover"]["image_id"]
@@ -159,7 +166,11 @@ fn year_of(secs: i64) -> i64 {
 }
 
 pub fn build(ctx: &mut Ctx) -> Res {
-    let cycle = if ctx.complete {
+    // Une fois : tous les jeux sont relus pour connaître leurs portages.
+    let ports_read = ctx.db.done(PORTS_STEP)?;
+    let cycle = if !ports_read {
+        "portages".to_owned()
+    } else if ctx.complete {
         format!("{}-{:02}", ctx.year, ctx.month)
     } else {
         "complet".to_owned()
@@ -197,7 +208,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
         .meta(&last_key)?
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let filter = if ctx.complete {
+    let filter = if ctx.complete && ports_read {
         format!(" & updated_at > {since}")
     } else {
         String::new()
@@ -208,7 +219,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
             "games",
             &format!(
                 "fields id,name,slug,alternative_names.name,first_release_date,genres,platforms,\
-                 total_rating_count,cover.image_id; where id > {last}{filter}; \
+                 total_rating_count,cover.image_id,ports,version_parent; where id > {last}{filter}; \
                  sort id asc; limit {PAGE};"
             ),
         )?;
@@ -229,6 +240,10 @@ pub fn build(ctx: &mut Ctx) -> Res {
     }
     ctx.db.set_meta("igdb_depuis", &cycle_start.to_string())?;
     ctx.db.mark(&done)?;
+    if !ports_read {
+        ctx.db.mark(PORTS_STEP)?;
+        println!("Jeux relus avec leurs portages.");
+    }
     Ok(())
 }
 
