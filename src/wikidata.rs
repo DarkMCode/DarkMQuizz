@@ -1449,6 +1449,13 @@ fn sound_logos(ctx: &mut Ctx) -> Res {
     if ctx.db.done(STEP)? {
         return Ok(());
     }
+    // Quota du jour déjà atteint à un lancement précédent : rien avant demain
+    // (sinon chaque demande refusée attend plusieurs minutes).
+    let (_, _, date, _) = crate::today();
+    if ctx.db.meta("logos_sonores_quota")?.as_deref() == Some(date.as_str()) {
+        println!("Logos sonores : quota YouTube du jour déjà atteint, la suite demain.");
+        return Ok(());
+    }
     let key = std::env::var("YOUTUBE_API_KEY").unwrap_or_default();
     if key.is_empty() {
         println!("Logos sonores : clé YouTube absente (secret YOUTUBE_API_KEY), étape remise à plus tard.");
@@ -1496,12 +1503,20 @@ fn sound_logos(ctx: &mut Ctx) -> Res {
         let json = match crate::http::request("GET", &url, &[], crate::http::Body::Empty, false) {
             Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
                 .map_err(|e| format!("YouTube : réponse illisible ({e})"))?,
-            // Quota du jour épuisé (403) : la suite au prochain lancement.
-            Err(crate::http::Fail::Status(403, _)) => {
+            // Quota du jour épuisé (403 ou 429) : la suite au prochain lancement.
+            Err(crate::http::Fail::Status(403 | 429, _)) => {
+                ctx.db.set_meta("logos_sonores_quota", &date)?;
                 println!("Logos sonores : quota YouTube du jour atteint ({searched} marques cherchées, {found} trouvées) ; la suite au prochain lancement.");
                 return Ok(());
             }
-            Err(f) => return Err(Stop::Fail(f.text(&url))),
+            // Autre erreur : notée, et la suite au prochain lancement (sans
+            // arrêter les autres thèmes).
+            Err(f) => {
+                let e = format!("Logos sonores : {}", f.text(&url));
+                println!("  ERREUR : {e}");
+                crate::log(&e);
+                return Ok(());
+            }
         };
         searched += 1;
         let videos: Vec<String> = json["items"]
@@ -1543,7 +1558,6 @@ fn sound_logos(ctx: &mut Ctx) -> Res {
 pub fn build(ctx: &mut Ctx) -> Res {
     slogan_languages_once(ctx)?;
     language_families_once(ctx)?;
-    sound_logos(ctx)?;
     let views = views::load()?;
     if views.is_empty() {
         // Rien d'anormal : les visites se calculent d'abord ; ce thème suit.
@@ -1576,6 +1590,8 @@ pub fn build(ctx: &mut Ctx) -> Res {
         details(ctx, theme, &detail, &mut names)?;
     }
     quotes(ctx, &detail)?;
+    // En dernier : ne retarde ni n'arrête les autres thèmes.
+    sound_logos(ctx)?;
     Ok(())
 }
 
