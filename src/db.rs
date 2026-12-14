@@ -344,6 +344,38 @@ impl Db {
         tx.commit().map_err(err)
     }
 
+    /// Marque de ce lancement (colonne `modifie` des entrées changées).
+    pub fn stamp(&self) -> String {
+        self.stamp.clone()
+    }
+
+    /// Remplace les données des éléments d'un thème (toutes leurs entrées),
+    /// marquées comme modifiées pour être publiées. Rend le nombre
+    /// d'éléments changés.
+    pub fn set_data(&mut self, theme: &str, values: &[(String, String)]) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(err)?;
+        let mut count = 0;
+        {
+            let mut update = tx
+                .prepare_cached(
+                    "UPDATE items SET data = ?3, modifie = ?4
+                     WHERE theme = ?1 AND id = ?2 AND data IS NOT ?3",
+                )
+                .map_err(err)?;
+            for (id, data) in values {
+                if update
+                    .execute(params![theme, id, data, self.stamp])
+                    .map_err(err)?
+                    > 0
+                {
+                    count += 1;
+                }
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(count)
+    }
+
     /// Noms des valeurs des critères (ex. « Q1234 » → « Impressionnisme »),
     /// pour l'affichage dans le jeu.
     pub fn save_names(&mut self, names: &[(String, String)]) -> Result<(), String> {

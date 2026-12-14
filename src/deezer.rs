@@ -131,8 +131,10 @@ fn slowed() {
 
 /// Identifiant MusicBrainz de chaque artiste (Wikidata), ajouté à sa fiche
 /// une fois par cycle : fanart.tv le demande pour les logos de groupes.
+/// Les fiches sont marquées comme modifiées pour être publiées (la première
+/// version de cette étape ne le faisait pas : d'où le nouveau nom d'étape).
 fn musicbrainz_once(ctx: &mut Ctx, key: &str) -> Res {
-    let step = format!("{key}:musicbrainz");
+    let step = format!("{key}:musicbrainz-publie");
     if ctx.db.done(&step)? {
         return Ok(());
     }
@@ -153,6 +155,7 @@ fn musicbrainz_once(ctx: &mut Ctx, key: &str) -> Res {
         }
     }
     let err = |e: rusqlite::Error| e.to_string();
+    let stamp = ctx.db.stamp();
     let conn = ctx.db.conn();
     let rows: Vec<(i64, String)> = {
         let mut stmt = conn
@@ -177,16 +180,13 @@ fn musicbrainz_once(ctx: &mut Ctx, key: &str) -> Res {
         let Some(mbid) = by_qid.get(&qid) else {
             continue;
         };
-        if value["musicbrainz"].as_str() == Some(mbid.as_str()) {
-            continue;
-        }
         let Some(fields) = value.as_object_mut() else {
             continue;
         };
         fields.insert("musicbrainz".to_owned(), json!(mbid));
         tx.execute(
-            "UPDATE items SET data = ?1 WHERE rowid = ?2",
-            params![value.to_string(), rowid],
+            "UPDATE items SET data = ?1, modifie = ?3 WHERE rowid = ?2",
+            params![value.to_string(), rowid, stamp],
         )
         .map_err(err)?;
         count += 1;

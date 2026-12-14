@@ -268,6 +268,8 @@ pub enum Kind {
     /// Toutes les valeurs actuelles de la propriété `path` (ex. « P36 ») :
     /// ni dépréciées, ni terminées (date de fin).
     Current,
+    /// Tous les textes avec leur langue (« fr:texte »), séparés par « | ».
+    Langs,
 }
 
 fn field_query(qids: &[u32], fields: &[Field]) -> String {
@@ -311,6 +313,13 @@ fn field_query(qids: &[u32], fields: &[Field]) -> String {
                     "OPTIONAL {{ ?q skos:altLabel {v} . FILTER(LANG({v}) = \"fr\") }}\n"
                 ));
             }
+            Kind::Langs => {
+                select.push_str(&format!(
+                    " (GROUP_CONCAT(DISTINCT CONCAT(LANG({v}), \":\", STR({v})); separator=\"|\") AS ?{})",
+                    f.name
+                ));
+                body.push_str(&format!("OPTIONAL {{ ?q {} {v} . }}\n", f.path));
+            }
             Kind::Current => {
                 select.push_str(&format!(
                     " (GROUP_CONCAT(DISTINCT STR({v}); separator=\"|\") AS ?{})",
@@ -349,6 +358,21 @@ impl Record {
             .split('|')
             .filter(|s| !s.is_empty())
             .collect()
+    }
+    /// Les textes d'un champ « Langs », rangés par langue (« fr » → textes).
+    pub fn by_lang(&self, name: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for value in self.list(name) {
+            if let Some((lang, text)) = value.split_once(':') {
+                let text = text.trim();
+                if !lang.is_empty() && !text.is_empty() {
+                    out.entry(lang.to_owned())
+                        .or_default()
+                        .push(text.to_owned());
+                }
+            }
+        }
+        out
     }
     /// Les valeurs « Q… » d'un champ, en numéros.
     pub fn qids(&self, name: &str) -> Vec<u32> {

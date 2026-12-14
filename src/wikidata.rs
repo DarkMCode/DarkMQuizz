@@ -654,7 +654,7 @@ fn fields_of(theme: &str) -> Vec<Field> {
             Field {
                 name: "slogan",
                 path: "wdt:P1451",
-                kind: Kind::All,
+                kind: Kind::Langs,
             },
             Field {
                 name: "y",
@@ -845,7 +845,8 @@ fn items_of(theme: &'static str, r: &Record, d: &Detail, names: &Names) -> (Vec<
         "marques" => {
             let is_brand = r.qids("cls").iter().any(|c| d.classes.brands.contains(c));
             let logo = commons(r.get("logo"));
-            let slogans = r.list("slogan");
+            // Slogans rangés par langue : le jeu prend ceux de sa langue.
+            let slogans = r.by_lang("slogan");
             // Les entreprises (pas des marques) : seulement avec un logo ou un
             // slogan, sinon rien à demander.
             if !is_brand && logo.is_empty() && slogans.is_empty() {
@@ -1121,7 +1122,69 @@ fn refresh(ctx: &mut Ctx, views: &[u32]) -> Res {
     Ok(())
 }
 
+/// Une seule fois : les slogans des marques déjà dans la base sont relus
+/// avec leur langue (avant, seul le texte était gardé). Rien d'autre n'est
+/// redemandé.
+fn slogan_languages_once(ctx: &mut Ctx) -> Res {
+    const STEP: &str = "marques:slogans-langues";
+    if ctx.db.done(STEP)? {
+        return Ok(());
+    }
+    let err = |e: rusqlite::Error| e.to_string();
+    let rows: Vec<(String, String)> = {
+        let conn = ctx.db.conn();
+        let mut stmt = conn
+            .prepare("SELECT id, MIN(data) FROM items WHERE theme = 'marques' GROUP BY id")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)?
+    };
+    let qids: Vec<u32> = rows
+        .iter()
+        .filter_map(|(id, _)| id.strip_prefix('Q')?.parse().ok())
+        .collect();
+    let field = [Field {
+        name: "slogan",
+        path: "wdt:P1451",
+        kind: Kind::Langs,
+    }];
+    let mut slogans: HashMap<u32, std::collections::BTreeMap<String, Vec<String>>> = HashMap::new();
+    for chunk in qids.chunks(2000) {
+        time_left()?;
+        for r in wd::fetch(chunk, &field)? {
+            slogans.insert(r.qid, r.by_lang("slogan"));
+        }
+    }
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut with_french = 0usize;
+    for (id, data) in rows {
+        let Some(qid) = id.strip_prefix('Q').and_then(|q| q.parse::<u32>().ok()) else {
+            continue;
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_str(&data).unwrap_or(serde_json::Value::Null);
+        let Some(fields) = value.as_object_mut() else {
+            continue;
+        };
+        let by_lang = slogans.remove(&qid).unwrap_or_default();
+        if by_lang.contains_key("fr") {
+            with_french += 1;
+        }
+        fields.insert("slogans".to_owned(), json!(by_lang));
+        values.push((id, value.to_string()));
+    }
+    let count = ctx.db.set_data("marques", &values)?;
+    println!(
+        "Slogans avec leur langue : {count} fiches de marques complétées ({with_french} marques avec un slogan en français)."
+    );
+    ctx.db.mark(STEP)?;
+    Ok(())
+}
+
 pub fn build(ctx: &mut Ctx) -> Res {
+    slogan_languages_once(ctx)?;
     let views = views::load()?;
     if views.is_empty() {
         // Rien d'anormal : les visites se calculent d'abord ; ce thème suit.
