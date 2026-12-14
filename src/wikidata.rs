@@ -1183,8 +1183,177 @@ fn slogan_languages_once(ctx: &mut Ctx) -> Res {
     Ok(())
 }
 
+/// Une seule fois : famille et zone de chaque langue d'après Glottolog
+/// (classification de référence, par code ISO 639-3), à la place de celles
+/// tirées de Wikidata (familles en double, continents manquants). Les
+/// sous-ensembles deviennent « famille=<glottocode>;continent=<zone> » ;
+/// noms des familles : clés « glottolog:<glottocode> ».
+fn language_families_once(ctx: &mut Ctx) -> Res {
+    const STEP: &str = "langues:glottolog";
+    const URL: &str =
+        "https://raw.githubusercontent.com/glottolog/glottolog-cldf/master/cldf/languages.csv";
+    if ctx.db.done(STEP)? {
+        return Ok(());
+    }
+    let bytes = crate::http::request("GET", URL, &[], crate::http::Body::Empty, true)
+        .map_err(|f| f.text(URL))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or_default().split(',').collect();
+    let col = |name: &str| header.iter().position(|h| h.trim() == name);
+    let (Some(c_id), Some(c_name), Some(c_area), Some(c_iso), Some(c_family)) = (
+        col("ID"),
+        col("Name"),
+        col("Macroarea"),
+        col("ISO639P3code"),
+        col("Family_ID"),
+    ) else {
+        return Err(Stop::Fail(format!(
+            "Glottolog : colonnes inattendues ({})",
+            header.join(",")
+        )));
+    };
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut by_iso: HashMap<String, (String, String)> = HashMap::new();
+    for line in lines {
+        let f = split_csv(line);
+        let get = |i: usize| f.get(i).map(|s| s.trim()).unwrap_or_default();
+        let id = get(c_id);
+        names.insert(id.to_owned(), get(c_name).to_owned());
+        let iso = get(c_iso);
+        if iso.is_empty() {
+            continue;
+        }
+        // Langue isolée : sa propre famille.
+        let family = if get(c_family).is_empty() {
+            id
+        } else {
+            get(c_family)
+        };
+        // Plusieurs zones (« Africa;Eurasia;… ») : l'Eurasie d'abord, sinon la 1re.
+        let areas: Vec<&str> = get(c_area).split(';').map(str::trim).collect();
+        let area = if areas.contains(&"Eurasia") {
+            "Eurasia"
+        } else {
+            areas[0]
+        };
+        let area = area.to_lowercase().replace(' ', "-");
+        let area = if area.is_empty() {
+            "inconnu".to_owned()
+        } else {
+            area
+        };
+        by_iso.insert(iso.to_owned(), (family.to_owned(), area));
+    }
+    let rows: Vec<(String, String, i64, String, String)> = {
+        let err = |e: rusqlite::Error| e.to_string();
+        let conn = ctx.db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, MIN(name), MAX(notoriety), MIN(link), MIN(data) FROM items \
+                 WHERE theme = 'langues' GROUP BY id",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)?
+    };
+    let mut items = Vec::new();
+    let mut family_names: Vec<(String, String)> = Vec::new();
+    let mut matched = 0usize;
+    for (id, name, notoriety, link, data) in rows {
+        let value: serde_json::Value =
+            serde_json::from_str(&data).unwrap_or(serde_json::Value::Null);
+        // Macrolangues (« ara », « zho »…) : absentes de Glottolog, on prend
+        // leur langue principale.
+        let found = value["iso3"]
+            .as_str()
+            .map(|iso| {
+                MACROLANGUAGES
+                    .iter()
+                    .find(|(m, _)| *m == iso)
+                    .map_or(iso, |(_, main)| *main)
+            })
+            .and_then(|iso| by_iso.get(iso));
+        let subset = match found {
+            Some((family, area)) => {
+                matched += 1;
+                if let Some(n) = names.get(family) {
+                    family_names.push((format!("glottolog:{family}"), n.clone()));
+                }
+                format!("famille={family};continent={area}")
+            }
+            None => "famille=aucune;continent=inconnu".to_owned(),
+        };
+        items.push(Item {
+            theme: "langues",
+            subset,
+            id,
+            name,
+            notoriety: notoriety.max(0) as u64,
+            link,
+            data,
+        });
+    }
+    family_names.sort();
+    family_names.dedup();
+    ctx.db.save_names(&family_names)?;
+    println!(
+        "Glottolog : {matched} langues sur {} avec leur famille et leur zone",
+        items.len()
+    );
+    ctx.db.replace_theme("langues", STEP, &items)?;
+    Ok(())
+}
+
+/// Macrolangue ISO 639-3 → sa langue principale (code présent dans Glottolog).
+const MACROLANGUAGES: &[(&str, &str)] = &[
+    ("ara", "arb"),
+    ("iku", "ike"),
+    ("kon", "kng"),
+    ("orm", "gaz"),
+    ("oji", "ojg"),
+    ("srd", "src"),
+    ("grn", "gug"),
+    ("kau", "knc"),
+    ("que", "quz"),
+    ("swa", "swh"),
+    ("zho", "cmn"),
+    ("mlg", "plt"),
+    ("yid", "ydd"),
+    ("est", "ekk"),
+    ("fas", "pes"),
+    ("msa", "zsm"),
+    ("aze", "azj"),
+];
+
+/// Champs d'une ligne CSV (virgules ; guillemets doubles).
+fn split_csv(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(std::mem::take(&mut field)),
+            c => field.push(c),
+        }
+    }
+    out.push(field);
+    out
+}
+
 pub fn build(ctx: &mut Ctx) -> Res {
     slogan_languages_once(ctx)?;
+    language_families_once(ctx)?;
     let views = views::load()?;
     if views.is_empty() {
         // Rien d'anormal : les visites se calculent d'abord ; ce thème suit.
