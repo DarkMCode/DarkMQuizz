@@ -164,6 +164,45 @@ impl Db {
         tx.commit().map_err(err)
     }
 
+    /// Remplace toutes les entrées d'un thème par `items` et marque l'étape
+    /// faite, d'un seul coup (les entrées qui n'existent plus disparaissent).
+    pub fn replace_theme(&mut self, theme: &str, step: &str, items: &[Item]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(err)?;
+        {
+            tx.execute("DELETE FROM items WHERE theme = ?1", [theme])
+                .map_err(err)?;
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO items (theme, subset, id, name, notoriety, link, data, modifie)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT (theme, subset, id) DO UPDATE SET
+                         name = excluded.name,
+                         notoriety = excluded.notoriety,
+                         link = excluded.link,
+                         data = excluded.data,
+                         modifie = excluded.modifie",
+                )
+                .map_err(err)?;
+            for item in items {
+                insert
+                    .execute(params![
+                        item.theme,
+                        item.subset,
+                        item.id,
+                        item.name,
+                        item.notoriety.min(i64::MAX as u64) as i64,
+                        item.link,
+                        item.data,
+                        self.stamp
+                    ])
+                    .map_err(err)?;
+            }
+            tx.execute("INSERT OR IGNORE INTO progress (step) VALUES (?1)", [step])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+
     /// Oublie les étapes qui commencent par `prefix` (elles seront refaites).
     pub fn forget(&self, prefix: &str) -> Result<(), String> {
         self.conn
