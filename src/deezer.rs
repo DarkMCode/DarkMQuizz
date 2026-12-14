@@ -8,13 +8,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::json;
+use rusqlite::params;
+use serde_json::{json, Value};
 
 use crate::{
-    Ctx, Res,
     db::Item,
     http, time_left,
     wd::{self, Field, Kind},
+    Ctx, Res,
 };
 
 const API: &str = "https://api.deezer.com";
@@ -126,6 +127,77 @@ fn slowed() {
         println!("  [musique] Deezer freine : {count} attentes de 5 s depuis une minute");
         *state = Some((Instant::now(), 0));
     }
+}
+
+/// Identifiant MusicBrainz de chaque artiste (Wikidata), ajouté à sa fiche
+/// une fois par cycle : fanart.tv le demande pour les logos de groupes.
+fn musicbrainz_once(ctx: &mut Ctx, key: &str) -> Res {
+    let step = format!("{key}:musicbrainz");
+    if ctx.db.done(&step)? {
+        return Ok(());
+    }
+    // Artistes Deezer de Wikidata qui ont un identifiant MusicBrainz.
+    let mut by_qid: HashMap<u32, String> = HashMap::new();
+    for digit in 1..=9 {
+        let rows = wd::query_all(
+            &format!(
+                "SELECT ?q ?m WHERE {{ ?q wdt:P2722 ?d ; wdt:P434 ?m . \
+                 FILTER(STRSTARTS(?d, \"{digit}\")) }}"
+            ),
+            "MusicBrainz des artistes Deezer",
+        )?;
+        for r in rows {
+            if let (Some(q), Some(m)) = (r.get("q").and_then(|v| wd::qid(v)), r.get("m")) {
+                by_qid.entry(q).or_insert_with(|| m.to_string());
+            }
+        }
+    }
+    let err = |e: rusqlite::Error| e.to_string();
+    let conn = ctx.db.conn();
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT rowid, data FROM items WHERE theme = 'artistes'")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)?
+    };
+    let tx = conn.transaction().map_err(err)?;
+    let mut count = 0usize;
+    for (rowid, data) in rows {
+        let mut value: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+        let Some(qid) = value["wikidata"]
+            .as_str()
+            .and_then(|q| q.strip_prefix('Q'))
+            .and_then(|q| q.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(mbid) = by_qid.get(&qid) else {
+            continue;
+        };
+        if value["musicbrainz"].as_str() == Some(mbid.as_str()) {
+            continue;
+        }
+        let Some(fields) = value.as_object_mut() else {
+            continue;
+        };
+        fields.insert("musicbrainz".to_owned(), json!(mbid));
+        tx.execute(
+            "UPDATE items SET data = ?1 WHERE rowid = ?2",
+            params![value.to_string(), rowid],
+        )
+        .map_err(err)?;
+        count += 1;
+    }
+    tx.commit().map_err(err)?;
+    println!(
+        "Identifiants MusicBrainz : {count} fiches d'artistes complétées ({} artistes dans Wikidata).",
+        by_qid.len()
+    );
+    ctx.db.mark(&step)?;
+    Ok(())
 }
 
 /// Cycle de trois mois (ex. « 2026-T4 »).
@@ -289,6 +361,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
     let cycle = cycle(ctx);
     let key = format!("deezer:{cycle}");
     if ctx.db.done(&format!("{key}:fini"))? {
+        musicbrainz_once(ctx, &key)?;
         println!("Déjà à jour pour ce trimestre.");
         return Ok(());
     }
@@ -378,6 +451,7 @@ pub fn build(ctx: &mut Ctx) -> Res {
         }
     }
     ctx.db.mark(&format!("{key}:fini"))?;
+    musicbrainz_once(ctx, &key)?;
     Ok(())
 }
 
