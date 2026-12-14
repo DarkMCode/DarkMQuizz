@@ -1351,9 +1351,199 @@ fn split_csv(line: &str) -> Vec<String> {
     out
 }
 
+/// Marques cherchées au plus (les plus connues d'abord), et nombre de
+/// logos sonores trouvés qui suffit.
+const SOUND_LOGO_BRANDS: usize = 5000;
+const SOUND_LOGO_WANTED: usize = 500;
+/// Mots qui désignent un logo sonore dans le titre d'une vidéo.
+const SOUND_LOGO_WORDS: &[&str] = &[
+    "logo sonore",
+    "identite sonore",
+    "signature sonore",
+    "jingle",
+    "sound logo",
+    "sonic logo",
+    "audio logo",
+    "musical logo",
+];
+/// Mots qui écartent une vidéo (compilations, versions modifiées…).
+const SOUND_LOGO_EXCLUDED: &[&str] = &[
+    "remix",
+    "compilation",
+    "top",
+    "evolution",
+    "history",
+    "histoire",
+    "parodie",
+    "parody",
+    "earrape",
+    "reversed",
+    "effects",
+    "sponsored by",
+    "variations",
+    "slowed",
+    "extended",
+];
+
+/// Texte comparable : minuscules sans accents, mots séparés par une espace,
+/// une espace au début et à la fin.
+fn plain_words(text: &str) -> String {
+    let mut out = String::from(" ");
+    for c in text.chars().flat_map(char::to_lowercase) {
+        let c = match c {
+            'à' | 'â' | 'ä' | 'á' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' | 'í' => 'i',
+            'ô' | 'ö' | 'ó' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' => 'u',
+            c => c,
+        };
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    if !out.ends_with(' ') {
+        out.push(' ');
+    }
+    out
+}
+
+/// Texte encodé pour une adresse.
+fn url_encoded(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// La vidéo est-elle le logo sonore de cette marque ?
+fn sound_logo_ok(title: &str, brand: &str) -> bool {
+    let t = plain_words(title);
+    let b = plain_words(brand);
+    b.trim().len() > 1
+        && t.contains(&b)
+        && SOUND_LOGO_WORDS
+            .iter()
+            .any(|w| t.contains(&format!(" {w} ")))
+        && !SOUND_LOGO_EXCLUDED
+            .iter()
+            .any(|w| t.contains(&format!(" {w} ")))
+}
+
+/// Logos sonores des marques, de la plus connue à la moins connue, jusqu'à
+/// en avoir trouvé `SOUND_LOGO_WANTED` (au plus `SOUND_LOGO_BRANDS` marques
+/// cherchées) : une recherche YouTube par marque (clé `YOUTUBE_API_KEY` des secrets GitHub), vidéos gardées dans
+/// la fiche (« logos_sonores »). Environ 100 recherches par jour (quota de
+/// la clé) : l'étape reprend au lancement suivant là où elle s'est arrêtée.
+fn sound_logos(ctx: &mut Ctx) -> Res {
+    const STEP: &str = "marques:logos-sonores";
+    if ctx.db.done(STEP)? {
+        return Ok(());
+    }
+    let key = std::env::var("YOUTUBE_API_KEY").unwrap_or_default();
+    if key.is_empty() {
+        println!("Logos sonores : clé YouTube absente (secret YOUTUBE_API_KEY), étape remise à plus tard.");
+        return Ok(());
+    }
+    let brands: Vec<(String, String, String)> = {
+        let err = |e: rusqlite::Error| e.to_string();
+        let conn = ctx.db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, MIN(name), MIN(data) FROM items WHERE theme = 'marques' \
+                 GROUP BY id ORDER BY MAX(notoriety) DESC LIMIT ?1",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([SOUND_LOGO_BRANDS as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)?
+    };
+    let (mut searched, mut found) = (0usize, 0usize);
+    // Logos déjà trouvés aux lancements précédents.
+    let mut total = brands
+        .iter()
+        .filter(|(_, _, data)| data.contains("\"logos_sonores\""))
+        .count();
+    for (id, name, data) in brands {
+        if total >= SOUND_LOGO_WANTED {
+            break;
+        }
+        let done = format!("logo-sonore:{id}");
+        if ctx.db.done(&done)? {
+            continue;
+        }
+        time_left()?;
+        let query = format!(
+            "{name} logo sonore|identité sonore|signature sonore|jingle|sound logo|sonic logo|audio logo"
+        );
+        let url = format!(
+            "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video\
+             &videoEmbeddable=true&maxResults=15&q={}&key={key}",
+            url_encoded(&query)
+        );
+        let json = match crate::http::request("GET", &url, &[], crate::http::Body::Empty, false) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("YouTube : réponse illisible ({e})"))?,
+            // Quota du jour épuisé (403) : la suite au prochain lancement.
+            Err(crate::http::Fail::Status(403, _)) => {
+                println!("Logos sonores : quota YouTube du jour atteint ({searched} marques cherchées, {found} trouvées) ; la suite au prochain lancement.");
+                return Ok(());
+            }
+            Err(f) => return Err(Stop::Fail(f.text(&url))),
+        };
+        searched += 1;
+        let videos: Vec<String> = json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| {
+                sound_logo_ok(
+                    &v["snippet"]["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace("&#39;", "'")
+                        .replace("&amp;", "&"),
+                    &name,
+                )
+            })
+            .filter_map(|v| v["id"]["videoId"].as_str().map(str::to_owned))
+            .collect();
+        if !videos.is_empty() {
+            found += 1;
+            total += 1;
+            let mut value: serde_json::Value =
+                serde_json::from_str(&data).unwrap_or(serde_json::Value::Null);
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("logos_sonores".to_owned(), json!(videos));
+                ctx.db
+                    .set_data("marques", &[(id.clone(), value.to_string())])?;
+            }
+        }
+        ctx.db.mark(&done)?;
+    }
+    println!(
+        "Logos sonores : fini ({total} marques avec un logo sonore ; {searched} cherchées à ce lancement, {found} trouvées)."
+    );
+    ctx.db.mark(STEP)?;
+    Ok(())
+}
+
 pub fn build(ctx: &mut Ctx) -> Res {
     slogan_languages_once(ctx)?;
     language_families_once(ctx)?;
+    sound_logos(ctx)?;
     let views = views::load()?;
     if views.is_empty() {
         // Rien d'anormal : les visites se calculent d'abord ; ce thème suit.
@@ -1392,6 +1582,20 @@ pub fn build(ctx: &mut Ctx) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logos_sonores_gardes_ou_ecartes() {
+        assert!(sound_logo_ok("SNCF - Logo sonore (2005)", "SNCF"));
+        assert!(sound_logo_ok("Intel Sound Logo", "Intel"));
+        assert!(sound_logo_ok(
+            "Identité sonore Société Générale",
+            "Société générale"
+        ));
+        assert!(!sound_logo_ok("Intel logo", "Intel"));
+        assert!(!sound_logo_ok("Netflix sound logo remix", "Netflix"));
+        assert!(!sound_logo_ok("Top 10 jingles SNCF", "SNCF"));
+        assert!(!sound_logo_ok("Jingle Bells", "SNCF"));
+    }
 
     #[test]
     fn epoques_et_siecles() {
